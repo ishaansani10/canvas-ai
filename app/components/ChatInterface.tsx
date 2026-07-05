@@ -2,6 +2,10 @@
 
 import { marked } from 'marked'
 import { useEffect, useRef, useState } from 'react'
+import EssayTab from './EssayTab'
+import FilesTab from './FilesTab'
+import FlashcardsTab from './FlashcardsTab'
+import GradeCalculator from './GradeCalculator'
 import QuizCard, { parseQuiz } from './QuizCard'
 
 type Course = { id: number; name: string; course_code: string }
@@ -24,6 +28,16 @@ export type Message = {
   timestamp?: string
 }
 
+export type CourseTab = 'chat' | 'files' | 'flashcards' | 'essay' | 'grade'
+
+const COURSE_TABS: { id: CourseTab; label: string }[] = [
+  { id: 'chat',       label: 'Chat' },
+  { id: 'files',      label: 'Files' },
+  { id: 'flashcards', label: 'Flashcards' },
+  { id: 'essay',      label: 'Essay Assistant' },
+  { id: 'grade',      label: 'Grade Calculator' },
+]
+
 type Props = {
   course?: Course
   context?: CourseContext
@@ -33,6 +47,12 @@ type Props = {
   isOverview?: boolean
   allCourses?: Course[]
   allContexts?: Record<number, CourseContext>
+  activeTab?: CourseTab
+  onTabChange?: (tab: CourseTab) => void
+  canvasUrl?: string
+  token?: string
+  initialMessage?: string | null
+  onInitialMessageConsumed?: () => void
 }
 
 const SUGGESTIONS = [
@@ -54,6 +74,51 @@ function formatTime(iso: string | undefined): string | null {
   return new Date(iso).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
 }
 
+function AiAvatar() {
+  return (
+    <div
+      style={{
+        width: 24,
+        height: 24,
+        borderRadius: '50%',
+        background: 'linear-gradient(135deg, var(--accent-primary), var(--accent-hover))',
+        flexShrink: 0,
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 20 20" fill="white" aria-hidden="true">
+        <path d="M10.394 2.08a1 1 0 00-.788 0l-7 3a1 1 0 000 1.84L5.25 8.051a.999.999 0 01.356-.257l4-1.714a1 1 0 11.788 1.838L7.667 9.088l1.94.831a1 1 0 00.787 0l7-3a1 1 0 000-1.838l-7-3zM3.31 9.397L5 10.12v4.102a8.969 8.969 0 00-1.05-.174 1 1 0 01-.89-.89 11.115 11.115 0 01.25-3.762zM9.3 16.573A9.026 9.026 0 007 14.935v-3.957l1.818.78a3 3 0 002.364 0l5.508-2.361a11.026 11.026 0 01.25 3.762 1 1 0 01-.89.89 8.968 8.968 0 00-5.35 2.524 1 1 0 01-1.4 0zM6 18a1 1 0 001-1v-2.065a8.935 8.935 0 00-2-.712V17a1 1 0 001 1z" />
+      </svg>
+    </div>
+  )
+}
+
+function TypingDots() {
+  return (
+    <div className="flex items-start gap-3 msg-enter-ai">
+      <AiAvatar />
+      <div className="flex items-center gap-1.5 pt-1">
+        {[0, 1, 2].map((i) => (
+          <span
+            key={i}
+            style={{
+              display: 'inline-block',
+              width: 7,
+              height: 7,
+              borderRadius: '50%',
+              backgroundColor: 'var(--accent-primary)',
+              animation: 'dot-pulse 1.2s ease-in-out infinite',
+              animationDelay: `${i * 150}ms`,
+            }}
+          />
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export default function ChatInterface({
   course,
   context,
@@ -63,6 +128,12 @@ export default function ChatInterface({
   isOverview,
   allCourses,
   allContexts,
+  activeTab,
+  onTabChange,
+  canvasUrl,
+  token,
+  initialMessage,
+  onInitialMessageConsumed,
 }: Props) {
   const isNewCourse = initialMessages.length === 0
 
@@ -74,9 +145,13 @@ export default function ChatInterface({
   const [userHasSent, setUserHasSent] = useState(
     () => initialMessages.some((m) => m.role === 'user' && !m.hidden)
   )
+  const [refreshRotating, setRefreshRotating] = useState(false)
+  const [welcomeExiting, setWelcomeExiting] = useState(false)
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const bufferRef = useRef('')
+  const rafRef = useRef<number | null>(null)
 
   const onHistoryUpdateRef = useRef(onHistoryUpdate)
   onHistoryUpdateRef.current = onHistoryUpdate
@@ -92,9 +167,24 @@ export default function ChatInterface({
   }, [messages])
 
   useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
     if (isNewCourse) triggerWelcome()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (initialMessage) {
+      setInput(initialMessage)
+      onInitialMessageConsumed?.()
+      textareaRef.current?.focus()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialMessage])
 
   function buildPayload(conversationMessages: Message[]) {
     const mapped = conversationMessages.map(({ role, content }) => ({ role, content }))
@@ -119,8 +209,12 @@ export default function ChatInterface({
   const fetchResponse = async (conversationMessages: Message[]) => {
     setIsResponding(true)
     setStreamingContent('')
+    bufferRef.current = ''
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
 
-    let full = ''
     let streamHadContent = false
 
     try {
@@ -134,16 +228,41 @@ export default function ChatInterface({
 
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
+      let sseBuffer = ''
 
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
-        const chunk = decoder.decode(value, { stream: true })
-        full += chunk
-        streamHadContent = true
-        setStreamingContent(full)
+        sseBuffer += decoder.decode(value, { stream: true })
+        const lines = sseBuffer.split('\n')
+        sseBuffer = lines.pop() ?? ''
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue
+          const data = line.slice(6)
+          if (data === '[DONE]') continue
+          try {
+            const parsed = JSON.parse(data) as { text?: string }
+            if (parsed.text) {
+              bufferRef.current += parsed.text
+              streamHadContent = true
+              if (rafRef.current === null) {
+                rafRef.current = requestAnimationFrame(() => {
+                  setStreamingContent(bufferRef.current)
+                  rafRef.current = null
+                })
+              }
+            }
+          } catch {}
+        }
       }
 
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
+      setStreamingContent(bufferRef.current)
+
+      const full = bufferRef.current
       setMessages((prev) => [
         ...prev,
         { id: crypto.randomUUID(), role: 'assistant', content: full, timestamp: new Date().toISOString() },
@@ -152,6 +271,7 @@ export default function ChatInterface({
       const lastUserContent = [...conversationMessages].reverse().find((m) => m.role === 'user')?.content ?? ''
 
       if (streamHadContent) {
+        const full = bufferRef.current
         setMessages((prev) => [
           ...prev,
           {
@@ -202,15 +322,45 @@ export default function ChatInterface({
 
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
-      let full = ''
+      bufferRef.current = ''
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
+      let sseBuffer = ''
 
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
-        full += decoder.decode(value, { stream: true })
-        setStreamingContent(full)
+        sseBuffer += decoder.decode(value, { stream: true })
+        const lines = sseBuffer.split('\n')
+        sseBuffer = lines.pop() ?? ''
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue
+          const data = line.slice(6)
+          if (data === '[DONE]') continue
+          try {
+            const parsed = JSON.parse(data) as { text?: string }
+            if (parsed.text) {
+              bufferRef.current += parsed.text
+              if (rafRef.current === null) {
+                rafRef.current = requestAnimationFrame(() => {
+                  setStreamingContent(bufferRef.current)
+                  rafRef.current = null
+                })
+              }
+            }
+          } catch {}
+        }
       }
 
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current)
+        rafRef.current = null
+      }
+      setStreamingContent(bufferRef.current)
+
+      const full = bufferRef.current
       setMessages([
         hiddenMsg,
         { id: crypto.randomUUID(), role: 'assistant', content: full, timestamp: new Date().toISOString() },
@@ -238,7 +388,14 @@ export default function ChatInterface({
     const trimmed = text.trim()
     if (!trimmed || isResponding) return
 
-    setUserHasSent(true)
+    if (!userHasSent) {
+      setWelcomeExiting(true)
+      setTimeout(() => {
+        setUserHasSent(true)
+        setWelcomeExiting(false)
+      }, 150)
+    }
+
     const userMsg: Message = {
       id: crypto.randomUUID(),
       role: 'user',
@@ -261,7 +418,7 @@ export default function ChatInterface({
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setInput(e.target.value)
     e.target.style.height = 'auto'
-    e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`
+    e.target.style.height = `${Math.min(e.target.scrollHeight, 200)}px`
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -271,7 +428,13 @@ export default function ChatInterface({
     }
   }
 
-  // ── Empty data detection (single-course only) ─────────────────────────────
+  const handleRefresh = () => {
+    setRefreshRotating(true)
+    setTimeout(() => setRefreshRotating(false), 600)
+    onRefresh()
+  }
+
+  // ── Derived state ─────────────────────────────────────────────────────────
 
   const missingData: string[] = []
   if (!isOverview && context) {
@@ -287,77 +450,170 @@ export default function ChatInterface({
   }
   const showNotice = !isOverview && missingData.length > 0 && !noticeDismissed
 
-  // ── Meta text ─────────────────────────────────────────────────────────────
-
   let metaText: string
   if (isOverview) {
     const totalAssignments = Object.values(allContexts ?? {})
       .flatMap((ctx) => (Array.isArray(ctx.assignments) ? ctx.assignments : []))
       .length
     const courseCount = allCourses?.length ?? 0
-    metaText = `${totalAssignments} total assignments across ${courseCount} courses`
+    metaText = `${totalAssignments} assignments · ${courseCount} courses`
   } else {
     const assignmentCount = context && Array.isArray(context.assignments) ? context.assignments.length : null
     const syllabusLoaded = context && context.syllabus !== null
     const metaParts: string[] = []
     if (assignmentCount !== null) metaParts.push(`${assignmentCount} assignment${assignmentCount !== 1 ? 's' : ''}`)
     if (syllabusLoaded) metaParts.push('Syllabus loaded')
-    metaText = metaParts.join(' | ')
+    metaText = metaParts.join(' · ')
   }
 
   const visibleMessages = messages.filter((m) => !m.hidden)
-  const showChips = !userHasSent && !isResponding && visibleMessages.some((m) => m.role === 'assistant')
+  const showWelcome = !userHasSent && visibleMessages.some((m) => m.role === 'assistant')
   const chips = isOverview ? OVERVIEW_SUGGESTIONS : SUGGESTIONS
-
   const displayName = isOverview ? 'All Courses Overview' : (course?.name ?? '')
-  const inputPlaceholder = isOverview ? 'Ask anything about your courses...' : 'Ask anything about this course...'
+  const courseCode = isOverview ? 'All Courses' : (course?.course_code ?? '')
+  // ── Render ────────────────────────────────────────────────────────────────
 
   return (
     <div className="flex flex-col h-full">
 
-      {/* Top bar */}
-      <div className="shrink-0 border-b border-zinc-800 px-4 py-3 md:px-6 md:py-4 flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <h2 className="text-white font-semibold text-base truncate">{displayName}</h2>
-          {metaText && <p className="text-zinc-500 text-xs mt-0.5">{metaText}</p>}
+      {/* Course header bar */}
+      <div
+        className="shrink-0 border-b border-surface-primary bg-surface-primary flex items-center justify-between px-4 gap-4"
+        style={{ height: 48 }}
+      >
+        {/* Left: code + name */}
+        <div className="flex items-baseline gap-1.5 min-w-0">
+          <span className="font-bold text-accent shrink-0" style={{ fontSize: 13 }}>
+            {courseCode}
+          </span>
+          {!isOverview && course && (
+            <>
+              <span className="text-content-muted shrink-0" style={{ fontSize: 13 }}>—</span>
+              <span
+                className="text-content-secondary truncate"
+                style={{ fontSize: 13 }}
+              >
+                {course.name}
+              </span>
+            </>
+          )}
         </div>
-        <div className="shrink-0 flex items-center gap-1.5">
+
+        {/* Right: meta + refresh */}
+        <div className="shrink-0 flex items-center gap-3">
+          {metaText && (
+            <>
+              <span className="text-content-muted hidden sm:block" style={{ fontSize: 12 }}>
+                {metaText}
+              </span>
+              <div className="hidden sm:block w-px bg-surface-secondary" style={{ height: 14 }} />
+            </>
+          )}
           <button
-            onClick={() => handleSend('Based on all my upcoming assignments and current grades, create a day-by-day study plan for the next 7 days. Format it as a clear schedule.')}
+            onClick={handleRefresh}
             disabled={isResponding}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:text-white bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg transition-colors"
-            aria-label="Generate study plan"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-            </svg>
-            <span className="hidden sm:inline">Study Plan</span>
-          </button>
-          <button
-            onClick={onRefresh}
-            className="p-2 text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-lg transition-colors"
+            className="flex items-center justify-center rounded-full text-content-muted hover:text-content-secondary hover:bg-surface-tertiary disabled:opacity-40 transition-colors"
+            style={{ width: 28, height: 28 }}
             aria-label="Refresh course data"
           >
-            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              width="16"
+              height="16"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className={refreshRotating ? 'refresh-spin' : ''}
+            >
+              <path d="M23 4v6h-6" />
+              <path d="M1 20v-6h6" />
+              <path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15" />
             </svg>
           </button>
         </div>
       </div>
 
+      {/* Tab bar */}
+      {activeTab !== undefined && !isOverview && (
+        <div
+          className="shrink-0 flex border-b border-surface-primary overflow-x-auto"
+          style={{ scrollbarWidth: 'none' }}
+        >
+          {COURSE_TABS.map((tab) => {
+            const isActive = activeTab === tab.id
+            return (
+              <button
+                key={tab.id}
+                onClick={() => onTabChange?.(tab.id)}
+                style={{
+                  fontSize: 13,
+                  fontWeight: 500,
+                  padding: '10px 16px',
+                  border: 'none',
+                  borderBottom: isActive ? '2px solid var(--accent-primary)' : '2px solid transparent',
+                  color: isActive ? 'var(--accent-primary)' : 'var(--text-muted)',
+                  marginBottom: -1,
+                  background: 'none',
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                  transition: 'color 0.15s ease',
+                  outline: 'none',
+                }}
+                onMouseEnter={(e) => { if (!isActive) e.currentTarget.style.color = 'var(--text-primary)' }}
+                onMouseLeave={(e) => { if (!isActive) e.currentTarget.style.color = 'var(--text-muted)' }}
+              >
+                {tab.label}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Non-chat tab content */}
+      {activeTab !== undefined && activeTab !== 'chat' ? (
+        activeTab === 'files' && course ? (
+          <FilesTab canvasUrl={canvasUrl ?? ''} token={token ?? ''} courseId={course.id} />
+        ) : activeTab === 'grade' && context ? (
+          <GradeCalculator context={context} />
+        ) : activeTab === 'flashcards' && context && course ? (
+          <FlashcardsTab context={context} courseId={course.id} />
+        ) : activeTab === 'essay' && course && context ? (
+          <EssayTab course={course} context={context} canvasUrl={canvasUrl ?? ''} token={token ?? ''} />
+        ) : (
+          <div className="flex-1 flex flex-col items-center justify-center gap-3 text-center p-8">
+            <p className="font-semibold text-content-primary" style={{ fontSize: 18 }}>
+              {COURSE_TABS.find((t) => t.id === activeTab)?.label}
+            </p>
+            <p className="text-content-muted" style={{ fontSize: 13 }}>Coming soon</p>
+          </div>
+        )
+      ) : (<>
+
       {/* Message area */}
-      <div className="flex-1 overflow-y-auto px-3 py-4 md:px-6 md:py-6">
-        <div className="flex flex-col gap-4">
+      <div className="flex-1 overflow-y-auto">
+        <div
+          className="mx-auto flex flex-col py-6"
+          style={{ maxWidth: 760, padding: '24px 16px' }}
+        >
 
           {/* Missing data notice */}
           {showNotice && (
-            <div className="rounded-xl border border-amber-700/40 bg-amber-900/15 px-4 py-3">
+            <div
+              className="rounded-xl px-4 py-3 mb-5"
+              style={{
+                border: '1px solid var(--color-warning-border)',
+                backgroundColor: 'var(--color-warning-bg)',
+              }}
+            >
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <p className="text-amber-300 text-xs font-medium mb-1">
+                  <p className="font-medium mb-1" style={{ fontSize: 12, color: 'var(--color-warning)' }}>
                     Some course data may be missing — your professor may not have published everything yet.
                   </p>
-                  <ul className="text-amber-400/70 text-xs space-y-0.5">
+                  <ul style={{ fontSize: 12, color: 'var(--color-warning)', opacity: 0.75 }}>
                     {missingData.map((item) => (
                       <li key={item}>· {item}</li>
                     ))}
@@ -365,7 +621,8 @@ export default function ChatInterface({
                 </div>
                 <button
                   onClick={() => setNoticeDismissed(true)}
-                  className="shrink-0 text-amber-600 hover:text-amber-400 text-sm leading-none mt-0.5"
+                  className="shrink-0 leading-none"
+                  style={{ fontSize: 14, color: 'var(--color-warning)', marginTop: 1 }}
                   aria-label="Dismiss"
                 >
                   ✕
@@ -374,172 +631,280 @@ export default function ChatInterface({
             </div>
           )}
 
-          {visibleMessages.map((msg) => {
-            if (msg.role === 'user') {
-              return (
-                <div key={msg.id} className="flex flex-col items-end gap-0.5 animate-slide-from-right">
-                  <div className="bg-blue-600 text-white rounded-2xl rounded-tr-sm px-4 py-2.5 max-w-[85%] md:max-w-[75%] text-sm whitespace-pre-wrap">
-                    {msg.content}
-                  </div>
-                  {formatTime(msg.timestamp) && (
-                    <span className="text-zinc-600 text-xs pr-1">{formatTime(msg.timestamp)}</span>
-                  )}
-                </div>
-              )
-            }
+          {/* Welcome state */}
+          {showWelcome && (
+            <div className={`flex flex-col items-center text-center mb-8 mt-4${welcomeExiting ? ' welcome-exit' : ''}`}>
+              <div
+                className="flex items-center justify-center rounded-full mb-4"
+                style={{
+                  width: 48,
+                  height: 48,
+                  background: 'linear-gradient(135deg, var(--accent-primary), var(--accent-hover))',
+                  boxShadow: 'var(--shadow-accent)',
+                }}
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 20 20" fill="white" aria-hidden="true">
+                  <path d="M10.394 2.08a1 1 0 00-.788 0l-7 3a1 1 0 000 1.84L5.25 8.051a.999.999 0 01.356-.257l4-1.714a1 1 0 11.788 1.838L7.667 9.088l1.94.831a1 1 0 00.787 0l7-3a1 1 0 000-1.838l-7-3zM3.31 9.397L5 10.12v4.102a8.969 8.969 0 00-1.05-.174 1 1 0 01-.89-.89 11.115 11.115 0 01.25-3.762zM9.3 16.573A9.026 9.026 0 007 14.935v-3.957l1.818.78a3 3 0 002.364 0l5.508-2.361a11.026 11.026 0 01.25 3.762 1 1 0 01-.89.89 8.968 8.968 0 00-5.35 2.524 1 1 0 01-1.4 0zM6 18a1 1 0 001-1v-2.065a8.935 8.935 0 00-2-.712V17a1 1 0 001 1z" />
+                </svg>
+              </div>
+              <h2 className="text-content-primary font-semibold" style={{ fontSize: 20 }}>
+                {displayName}
+              </h2>
+              <p className="text-content-secondary mt-1.5" style={{ fontSize: 13 }}>
+                {isOverview ? 'Ask me anything about your courses' : 'Ask me anything about this course'}
+              </p>
 
-            if (msg.type === 'error') {
-              return (
-                <div key={msg.id} className="flex flex-col items-start gap-0.5 max-w-[85%] md:max-w-[75%] animate-slide-from-left">
-                  <span className="text-zinc-400 text-xs px-1">Canvas AI</span>
-                  <div className="bg-red-950/40 border border-red-800/50 rounded-2xl rounded-tl-sm px-4 py-3 text-sm">
-                    <p className="text-red-300">{msg.content}</p>
-                    <button
-                      onClick={() => handleRetry(msg.id)}
-                      className="mt-2 text-xs text-red-400 hover:text-red-200 underline underline-offset-2"
+              <div
+                className="grid mt-5 w-full"
+                style={{ gridTemplateColumns: 'repeat(2, 1fr)', gap: 8, maxWidth: 480 }}
+              >
+                {chips.map((s, i) => (
+                  <button
+                    key={s}
+                    onClick={() => handleSend(s)}
+                    className="chip-enter text-left text-content-secondary hover:text-content-primary bg-surface-card border border-surface-primary hover:border-[var(--accent-primary)] hover:bg-surface-tertiary transition-all"
+                    style={{
+                      borderRadius: 'var(--radius-lg)',
+                      padding: '10px 16px',
+                      fontSize: 14,
+                      transitionDuration: '0.15s',
+                      animationDelay: `${i * 80}ms`,
+                    }}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Message list */}
+          <div className="flex flex-col" style={{ gap: 20 }}>
+            {visibleMessages.map((msg) => {
+
+              // ── User message ──────────────────────────────────────────────
+              if (msg.role === 'user') {
+                return (
+                  <div key={msg.id} className="flex flex-col items-end msg-enter-user">
+                    <div
+                      className="bg-user-bubble text-user-bubble whitespace-pre-wrap"
+                      style={{
+                        maxWidth: '75%',
+                        padding: '10px 16px',
+                        borderRadius: '18px 18px 4px 18px',
+                        fontSize: 15,
+                        lineHeight: 1.55,
+                      }}
                     >
-                      Retry
-                    </button>
-                  </div>
-                  {formatTime(msg.timestamp) && (
-                    <span className="text-zinc-600 text-xs pl-1">{formatTime(msg.timestamp)}</span>
-                  )}
-                </div>
-              )
-            }
-
-            if (msg.type === 'incomplete') {
-              return (
-                <div key={msg.id} className="flex flex-col items-start gap-0.5 max-w-[85%] md:max-w-[75%] animate-slide-from-left">
-                  <span className="text-zinc-400 text-xs px-1">Canvas AI</span>
-                  <div className="bg-zinc-800 text-white rounded-2xl rounded-tl-sm px-4 py-2.5 text-sm">
-                    {msg.content && (
-                      <div
-                        className="markdown"
-                        dangerouslySetInnerHTML={{ __html: marked.parse(msg.content) as string }}
-                      />
+                      {msg.content}
+                    </div>
+                    {formatTime(msg.timestamp) && (
+                      <span className="text-content-muted mt-1" style={{ fontSize: 11 }}>
+                        {formatTime(msg.timestamp)}
+                      </span>
                     )}
-                    <div className="mt-2 pt-2 border-t border-zinc-700 flex items-center gap-2">
-                      <span className="text-zinc-500 text-xs">Response incomplete</span>
-                      <button
-                        onClick={() => handleRetry(msg.id)}
-                        className="text-xs text-blue-400 hover:text-blue-300 underline underline-offset-2"
+                  </div>
+                )
+              }
+
+              // ── Error message ─────────────────────────────────────────────
+              if (msg.type === 'error') {
+                return (
+                  <div key={msg.id} className="flex items-start gap-3 msg-enter-ai">
+                    <AiAvatar />
+                    <div className="flex-1 min-w-0">
+                      <div
+                        className="rounded-xl px-4 py-3"
+                        style={{
+                          fontSize: 15,
+                          border: '1px solid var(--color-error-border)',
+                          backgroundColor: 'var(--color-error-bg)',
+                        }}
                       >
-                        Retry
-                      </button>
+                        <p style={{ color: 'var(--color-error)' }}>{msg.content}</p>
+                        <button
+                          onClick={() => handleRetry(msg.id)}
+                          className="mt-2 underline underline-offset-2"
+                          style={{ fontSize: 13, color: 'var(--color-error)' }}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                      {formatTime(msg.timestamp) && (
+                        <span className="text-content-muted mt-1 block" style={{ fontSize: 11 }}>
+                          {formatTime(msg.timestamp)}
+                        </span>
+                      )}
                     </div>
                   </div>
-                  {formatTime(msg.timestamp) && (
-                    <span className="text-zinc-600 text-xs pl-1">{formatTime(msg.timestamp)}</span>
-                  )}
-                </div>
-              )
-            }
+                )
+              }
 
-            const quiz = parseQuiz(msg.content)
-            if (quiz) {
+              // ── Incomplete message ────────────────────────────────────────
+              if (msg.type === 'incomplete') {
+                return (
+                  <div key={msg.id} className="flex items-start gap-3 msg-enter-ai">
+                    <AiAvatar />
+                    <div className="flex-1 min-w-0">
+                      {msg.content && (
+                        <div
+                          className="prose-canvas"
+                          dangerouslySetInnerHTML={{ __html: marked.parse(msg.content) as string }}
+                        />
+                      )}
+                      <div className="flex items-center gap-2 mt-2 pt-2 border-t border-surface-primary">
+                        <span className="text-content-muted" style={{ fontSize: 12 }}>Response incomplete</span>
+                        <button
+                          onClick={() => handleRetry(msg.id)}
+                          className="text-accent hover:text-[var(--accent-hover)] underline underline-offset-2"
+                          style={{ fontSize: 12 }}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                      {formatTime(msg.timestamp) && (
+                        <span className="text-content-muted mt-1 block" style={{ fontSize: 11 }}>
+                          {formatTime(msg.timestamp)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )
+              }
+
+              // ── Quiz message ──────────────────────────────────────────────
+              const quiz = parseQuiz(msg.content)
+              if (quiz) {
+                return (
+                  <div key={msg.id} className="flex items-start gap-3 msg-enter-ai">
+                    <AiAvatar />
+                    <div className="flex-1 min-w-0">
+                      <QuizCard {...quiz} onRetry={handleSend} />
+                      {formatTime(msg.timestamp) && (
+                        <span className="text-content-muted mt-1 block" style={{ fontSize: 11 }}>
+                          {formatTime(msg.timestamp)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )
+              }
+
+              // ── Normal AI message ─────────────────────────────────────────
               return (
-                <div key={msg.id} className="flex flex-col items-start gap-0.5 w-full max-w-2xl animate-slide-from-left">
-                  <span className="text-zinc-400 text-xs px-1">Canvas AI</span>
-                  <QuizCard {...quiz} onRetry={handleSend} />
-                  {formatTime(msg.timestamp) && (
-                    <span className="text-zinc-600 text-xs pl-1">{formatTime(msg.timestamp)}</span>
-                  )}
+                <div key={msg.id} className="flex items-start gap-3 msg-enter-ai">
+                  <AiAvatar />
+                  <div className="flex-1 min-w-0">
+                    <div
+                      className="prose-canvas"
+                      dangerouslySetInnerHTML={{ __html: marked.parse(msg.content) as string }}
+                    />
+                    {formatTime(msg.timestamp) && (
+                      <span className="text-content-muted mt-1 block" style={{ fontSize: 11 }}>
+                        {formatTime(msg.timestamp)}
+                      </span>
+                    )}
+                  </div>
                 </div>
               )
-            }
+            })}
 
-            return (
-              <div key={msg.id} className="flex flex-col items-start gap-0.5 max-w-[85%] md:max-w-[75%] animate-slide-from-left">
-                <span className="text-zinc-400 text-xs px-1">Canvas AI</span>
-                <div
-                  className="markdown bg-zinc-800 text-white rounded-2xl rounded-tl-sm px-4 py-2.5 text-sm"
-                  dangerouslySetInnerHTML={{ __html: marked.parse(msg.content) as string }}
-                />
-                {formatTime(msg.timestamp) && (
-                  <span className="text-zinc-600 text-xs pl-1">{formatTime(msg.timestamp)}</span>
-                )}
+            {/* Typing indicator */}
+            {isResponding && streamingContent === '' && <TypingDots />}
+
+            {/* Live streaming message */}
+            {isResponding && streamingContent !== null && streamingContent !== '' && (
+              <div className="flex items-start gap-3">
+                <AiAvatar />
+                <div className="flex-1 min-w-0">
+                  <div
+                    className="prose-canvas"
+                    dangerouslySetInnerHTML={{ __html: marked.parse(streamingContent) as string }}
+                  />
+                  <span className="inline-block text-content-muted animate-blink select-none">▋</span>
+                </div>
               </div>
-            )
-          })}
+            )}
 
-          {/* Typing indicator */}
-          {isResponding && streamingContent === '' && (
-            <div className="flex flex-col items-start gap-0.5 animate-slide-from-left">
-              <span className="text-zinc-400 text-xs px-1">Canvas AI</span>
-              <div className="bg-zinc-800 rounded-2xl rounded-tl-sm px-4 py-3.5 flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-zinc-400 animate-bounce" style={{ animationDelay: '0ms' }} />
-                <span className="w-2 h-2 rounded-full bg-zinc-400 animate-bounce" style={{ animationDelay: '150ms' }} />
-                <span className="w-2 h-2 rounded-full bg-zinc-400 animate-bounce" style={{ animationDelay: '300ms' }} />
-              </div>
-            </div>
-          )}
-
-          {/* Live streaming message */}
-          {isResponding && streamingContent !== null && streamingContent !== '' && (
-            <div className="flex flex-col items-start gap-0.5 max-w-[85%] md:max-w-[75%]">
-              <span className="text-zinc-400 text-xs px-1">Canvas AI</span>
-              <div className="bg-zinc-800 text-white rounded-2xl rounded-tl-sm px-4 py-2.5 text-sm">
-                <div
-                  className="markdown"
-                  dangerouslySetInnerHTML={{ __html: marked.parse(streamingContent) as string }}
-                />
-                <span className="inline-block text-zinc-300 animate-blink select-none">▋</span>
-              </div>
-            </div>
-          )}
-
-          {/* Suggestion chips */}
-          {showChips && (
-            <div className="flex flex-wrap gap-2 pt-1">
-              {chips.map((s) => (
-                <button
-                  key={s}
-                  onClick={() => handleSend(s)}
-                  className="border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 rounded-full px-4 py-2 text-sm text-zinc-300 transition-colors"
-                >
-                  {s}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div ref={messagesEndRef} />
-        </div>
-      </div>
-
-      {/* Input bar */}
-      <div className="shrink-0 border-t border-zinc-800 px-4 py-4">
-        {isResponding && (
-          <div className="flex items-center gap-1.5 mb-2 px-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
-            <span className="text-zinc-500 text-xs">Thinking...</span>
+            <div ref={messagesEndRef} />
           </div>
-        )}
-        <div className="flex items-end gap-2 bg-zinc-900 border border-zinc-700 rounded-xl px-4 py-2.5 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-transparent transition">
-          <textarea
-            ref={textareaRef}
-            value={input}
-            onChange={handleInputChange}
-            onKeyDown={handleKeyDown}
-            disabled={isResponding}
-            placeholder={inputPlaceholder}
-            rows={1}
-            className="flex-1 bg-transparent text-white placeholder-zinc-500 text-sm resize-none focus:outline-none disabled:opacity-50"
-            style={{ minHeight: '24px', maxHeight: '160px' }}
-          />
-          <button
-            onClick={() => handleSend(input)}
-            disabled={isResponding || !input.trim()}
-            className="shrink-0 p-2.5 md:p-1.5 bg-blue-600 hover:bg-blue-700 disabled:bg-zinc-700 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
-            aria-label="Send message"
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M3.478 2.405a.75.75 0 00-.926.94l2.432 7.905H13.5a.75.75 0 010 1.5H4.984l-2.432 7.905a.75.75 0 00.926.94 60.519 60.519 0 0018.445-8.986.75.75 0 000-1.218A60.517 60.517 0 003.478 2.405z" />
-            </svg>
-          </button>
         </div>
       </div>
+
+      {/* Input area */}
+      <div className="shrink-0 relative" style={{ backgroundColor: 'var(--bg-primary)' }}>
+        {/* Gradient fade over last messages */}
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'absolute',
+            top: -52,
+            left: 0,
+            right: 0,
+            height: 52,
+            background: 'linear-gradient(to bottom, transparent, var(--bg-primary))',
+            pointerEvents: 'none',
+          }}
+        />
+        <div className="mx-auto" style={{ maxWidth: 760, padding: '12px 16px 20px' }}>
+          <div className="input-chat">
+            <textarea
+              ref={textareaRef}
+              value={input}
+              onChange={handleInputChange}
+              onKeyDown={handleKeyDown}
+              disabled={isResponding}
+              placeholder="Message Canvas AI..."
+              rows={1}
+              className="w-full bg-transparent text-content-primary placeholder:text-content-muted resize-none focus:outline-none disabled:opacity-50 block"
+              style={{
+                minHeight: 48,
+                maxHeight: 200,
+                fontSize: 15,
+                lineHeight: 1.5,
+                padding: '12px 50px 12px 18px',
+              }}
+            />
+            <button
+              onClick={() => handleSend(input)}
+              disabled={isResponding || !input.trim()}
+              className="btn-send absolute flex items-center justify-center"
+              style={{
+                right: 10,
+                bottom: 8,
+                width: 32,
+                height: 32,
+                borderRadius: '50%',
+                backgroundColor: input.trim() ? 'var(--accent-primary)' : 'var(--bg-tertiary)',
+                color: input.trim() ? '#ffffff' : 'var(--text-muted)',
+                border: 'none',
+                cursor: input.trim() && !isResponding ? 'pointer' : 'default',
+              }}
+              aria-label="Send message"
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2.5}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <line x1="12" y1="19" x2="12" y2="5" />
+                <polyline points="5 12 12 5 19 12" />
+              </svg>
+            </button>
+          </div>
+          <p className="text-center mt-2" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            Canvas AI can make mistakes. Verify important dates on Canvas.
+          </p>
+        </div>
+      </div>
+
+      </>)}
 
     </div>
   )
