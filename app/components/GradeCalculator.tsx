@@ -21,6 +21,8 @@ type Props = {
     assignments: unknown
     enrollment: unknown
   }
+  isCompletedCourse?: boolean
+  termName?: string
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -35,21 +37,6 @@ const TARGET_GRADES = [
 ]
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-function letterGrade(pct: number): string {
-  if (pct >= 93) return 'A'
-  if (pct >= 90) return 'A-'
-  if (pct >= 87) return 'B+'
-  if (pct >= 83) return 'B'
-  if (pct >= 80) return 'B-'
-  if (pct >= 77) return 'C+'
-  if (pct >= 73) return 'C'
-  if (pct >= 70) return 'C-'
-  if (pct >= 67) return 'D+'
-  if (pct >= 63) return 'D'
-  if (pct >= 60) return 'D-'
-  return 'F'
-}
 
 function gradeColor(pct: number): string {
   if (pct >= 83) return 'var(--color-success)'
@@ -157,7 +144,7 @@ function BreakdownRow({ label, value }: { label: string; value: string }) {
 
 // ── GradeCalculator ───────────────────────────────────────────────────────────
 
-export default function GradeCalculator({ context }: Props) {
+export default function GradeCalculator({ context, isCompletedCourse, termName }: Props) {
   // ── Parse assignments ───────────────────────────────────────────────────────
   const allAssignments: Assignment[] = useMemo(
     () => (Array.isArray(context.assignments) ? (context.assignments as Assignment[]) : []),
@@ -195,16 +182,29 @@ export default function GradeCalculator({ context }: Props) {
   const totalInCourse = gradedPossible + remainingPossible
   const currentPct = gradedPossible > 0 ? (totalEarned / gradedPossible) * 100 : 0
 
-  // ── Enrollment grade (Canvas's weighted calculation, more accurate) ─────────
+  // ── Enrollment grade — read exactly what Canvas provides, never compute ──────
   const enrollmentGrade = useMemo(() => {
-    if (!Array.isArray(context.enrollment) || context.enrollment.length === 0) return null
+    if (!Array.isArray(context.enrollment) || context.enrollment.length === 0) return { score: null, letter: null }
     const e = (context.enrollment as Record<string, unknown>[])[0]
     const grades = e?.grades as Record<string, unknown> | undefined
-    const score = grades?.current_score
-    return typeof score === 'number' ? score : null
+    const score = typeof grades?.current_score === 'number' ? grades.current_score : null
+    const letter = typeof grades?.current_grade === 'string' ? grades.current_grade : null
+    return { score, letter }
   }, [context.enrollment])
 
-  const displayGrade = enrollmentGrade !== null ? enrollmentGrade : (gradedPossible > 0 ? currentPct : null)
+  // For display: Canvas letter grade > Canvas score > calculated score from assignment points
+  const displayGradeText: string | null =
+    enrollmentGrade.letter
+      ? enrollmentGrade.letter
+      : enrollmentGrade.score !== null
+        ? `${fmt(enrollmentGrade.score)}%`
+        : gradedPossible > 0
+          ? `${fmt(currentPct)}%`
+          : null
+
+  // For color: prefer score (precise) over falling back
+  const displayGradeScore: number | null =
+    enrollmentGrade.score ?? (gradedPossible > 0 ? currentPct : null)
 
   // ── Calculator 1: "What do I need?" ────────────────────────────────────────
   const [targetIdx, setTargetIdx] = useState(0)
@@ -258,7 +258,7 @@ export default function GradeCalculator({ context }: Props) {
             className="font-semibold text-content-muted mb-3"
             style={{ fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.07em' }}
           >
-            Grade Summary
+            {isCompletedCourse ? (termName ? `Final Grades · ${termName}` : 'Final Grades') : 'Grade Summary'}
           </p>
           <div
             style={{
@@ -269,9 +269,9 @@ export default function GradeCalculator({ context }: Props) {
           >
             <StatBox
               label="Current Grade"
-              value={displayGrade !== null ? `${fmt(displayGrade)}%` : '—'}
-              sub={displayGrade !== null ? letterGrade(displayGrade) : 'No data yet'}
-              color={displayGrade !== null ? gradeColor(displayGrade) : undefined}
+              value={displayGradeText ?? '—'}
+              sub={displayGradeText ? undefined : 'No data yet'}
+              color={displayGradeScore !== null ? gradeColor(displayGradeScore) : undefined}
             />
             <StatBox
               label="Graded"
@@ -291,7 +291,21 @@ export default function GradeCalculator({ context }: Props) {
           </div>
         </div>
 
+        {/* ── Completed course note ───────────────────────────────────────── */}
+        {isCompletedCourse && (
+          <div
+            className="rounded-2xl border border-surface-primary mb-5"
+            style={{ padding: '12px 16px', backgroundColor: 'var(--bg-tertiary)', display: 'flex', alignItems: 'center', gap: 10 }}
+          >
+            <span style={{ fontSize: 16 }}>🎓</span>
+            <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+              This course is complete. Grade breakdown is read-only — the calculators below are hidden.
+            </p>
+          </div>
+        )}
+
         {/* ── Two calculators ─────────────────────────────────────────────── */}
+        {!isCompletedCourse && (
         <div
           style={{
             display: 'grid',
@@ -456,18 +470,12 @@ export default function GradeCalculator({ context }: Props) {
                 className="rounded-xl p-3 mb-5 text-center"
                 style={{ backgroundColor: 'var(--bg-tertiary)' }}
               >
-                <p className="text-content-muted" style={{ fontSize: 11 }}>Projected Final Grade</p>
+                <p className="text-content-muted" style={{ fontSize: 11 }}>Projected Score</p>
                 <p
                   className="font-bold mt-1"
                   style={{ fontSize: 40, lineHeight: 1, color: gradeColor(projectedGrade) }}
                 >
                   {fmt(projectedGrade)}%
-                </p>
-                <p
-                  className="font-semibold mt-1"
-                  style={{ fontSize: 18, color: gradeColor(projectedGrade) }}
-                >
-                  {letterGrade(projectedGrade)}
                 </p>
               </div>
             )}
@@ -560,6 +568,7 @@ export default function GradeCalculator({ context }: Props) {
             )}
           </div>
         </div>
+        )} {/* end !isCompletedCourse */}
       </div>
     </div>
   )

@@ -22,7 +22,14 @@ import type { CourseAnalytics } from '../api/canvas/analytics/route'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-type Course = { id: number; name: string; course_code: string }
+type Term = { id: number; name: string; start_at: string | null; end_at: string | null }
+type Course = {
+  id: number
+  name: string
+  course_code: string
+  enrollment_state: 'active' | 'completed'
+  term?: Term
+}
 type CourseContext = {
   assignments: unknown | null
   syllabus: unknown | null
@@ -36,6 +43,8 @@ type Props = {
   courseContext: Record<number, CourseContext>
   canvasUrl: string
   token: string
+  loadingCourseId?: number | null
+  onLoadCourseContext?: (course: Course) => void
   onNavigateToCourse: (courseId: number) => void
 }
 
@@ -59,21 +68,6 @@ function courseColor(index: number): string {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-function letterGrade(pct: number): string {
-  if (pct >= 93) return 'A'
-  if (pct >= 90) return 'A-'
-  if (pct >= 87) return 'B+'
-  if (pct >= 83) return 'B'
-  if (pct >= 80) return 'B-'
-  if (pct >= 77) return 'C+'
-  if (pct >= 73) return 'C'
-  if (pct >= 70) return 'C-'
-  if (pct >= 67) return 'D+'
-  if (pct >= 63) return 'D'
-  if (pct >= 60) return 'D-'
-  return 'F'
-}
 
 function gradeColor(pct: number | null): string {
   if (pct === null) return 'var(--text-muted)'
@@ -262,19 +256,25 @@ function CourseTableRow({
             >
               {Math.round(course.currentGradePercent! * 10) / 10}%
             </span>
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 600,
-                backgroundColor: gradeBgColor(course.currentGradePercent),
-                color: gradeColor(course.currentGradePercent),
-                padding: '2px 6px',
-                borderRadius: 4,
-              }}
-            >
-              {letterGrade(course.currentGradePercent!)}
-            </span>
+            {course.currentGrade && (
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  backgroundColor: gradeBgColor(course.currentGradePercent),
+                  color: gradeColor(course.currentGradePercent),
+                  padding: '2px 6px',
+                  borderRadius: 4,
+                }}
+              >
+                {course.currentGrade}
+              </span>
+            )}
           </div>
+        ) : course.currentGrade ? (
+          <span style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: 15 }}>
+            {course.currentGrade}
+          </span>
         ) : (
           <span style={{ color: 'var(--text-muted)', fontSize: 13 }}>—</span>
         )}
@@ -353,7 +353,7 @@ function LoadingSkeleton() {
       >
         {block(28, 180)}
         <div className="grid grid-cols-2 lg:grid-cols-4" style={{ gap: 16 }}>
-          {[0, 1, 2, 3].map((i) => block(100))}
+          {[0, 1, 2, 3].map((i) => <div key={i} className="animate-pulse" style={{ height: 100, borderRadius: 12, backgroundColor: 'var(--bg-tertiary)' }} />)}
         </div>
         {block(220)}
         {block(300)}
@@ -391,6 +391,25 @@ function ErrorState({ message }: { message: string }) {
   )
 }
 
+// ── Past tab helpers ──────────────────────────────────────────────────────────
+
+function getEnrollmentGrade(ctx: CourseContext | undefined): { score: number | null; letter: string | null } {
+  if (!ctx) return { score: null, letter: null }
+  const entry = Array.isArray(ctx.enrollment) ? ctx.enrollment[0] : ctx.enrollment
+  if (!entry || typeof entry !== 'object') return { score: null, letter: null }
+  const g = (entry as Record<string, unknown>).grades
+  if (!g || typeof g !== 'object') return { score: null, letter: null }
+  const grades = g as Record<string, unknown>
+  return {
+    score: typeof grades.final_score === 'number' ? grades.final_score
+      : typeof grades.current_score === 'number' ? grades.current_score
+      : null,
+    letter: typeof grades.final_grade === 'string' ? grades.final_grade
+      : typeof grades.current_grade === 'string' ? grades.current_grade
+      : null,
+  }
+}
+
 // ── Main component ────────────────────────────────────────────────────────────
 
 export default function AnalyticsView({
@@ -398,12 +417,18 @@ export default function AnalyticsView({
   courseContext,
   canvasUrl: _canvasUrl,
   token: _token,
+  loadingCourseId,
+  onLoadCourseContext,
   onNavigateToCourse,
 }: Props) {
+  const [analyticsTab, setAnalyticsTab] = useState<'active' | 'past'>('active')
   const [analytics, setAnalytics] = useState<CourseAnalytics[] | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const chart = useChartColors()
+
+  const activeCourses = courses.filter((c) => c.enrollment_state === 'active')
+  const pastCourses = courses.filter((c) => c.enrollment_state === 'completed')
 
   useEffect(() => {
     const run = async () => {
@@ -411,13 +436,13 @@ export default function AnalyticsView({
       setError(null)
       try {
         const courseContexts: Record<string, unknown> = {}
-        for (const [id, ctx] of Object.entries(courseContext)) {
-          courseContexts[id] = ctx
+        for (const c of activeCourses) {
+          if (courseContext[c.id] !== undefined) courseContexts[String(c.id)] = courseContext[c.id]
         }
         const res = await fetch('/api/canvas/analytics', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ courses, courseContexts }),
+          body: JSON.stringify({ courses: activeCourses, courseContexts }),
         })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         setAnalytics((await res.json()) as CourseAnalytics[])
@@ -431,8 +456,193 @@ export default function AnalyticsView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  if (loading) return <LoadingSkeleton />
-  if (error) return <ErrorState message={error} />
+  // ── Past tab — build term groups + historical chart data ─────────────────
+  const pastTermMap = new Map<string, { termName: string; start_at: string | null; courses: Course[] }>()
+  for (const c of pastCourses) {
+    const key = c.term ? String(c.term.id) : '__no_term__'
+    const name = c.term?.name ?? 'Other'
+    if (!pastTermMap.has(key)) pastTermMap.set(key, { termName: name, start_at: c.term?.start_at ?? null, courses: [] })
+    pastTermMap.get(key)!.courses.push(c)
+  }
+  const pastTermGroups = Array.from(pastTermMap.values()).sort((a, b) => {
+    const aMs = a.start_at ? new Date(a.start_at).getTime() : 0
+    const bMs = b.start_at ? new Date(b.start_at).getTime() : 0
+    return bMs - aMs
+  })
+
+  // Historical performance chart: avg grade per term, sorted oldest → newest
+  const historicalData = pastTermGroups
+    .slice()
+    .reverse()
+    .map((group) => {
+      const scores = group.courses
+        .map((c) => getEnrollmentGrade(courseContext[c.id]).score)
+        .filter((s): s is number => s !== null)
+      const avg = scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : null
+      return { term: group.termName, avg, count: scores.length, total: group.courses.length }
+    })
+    .filter((d) => d.avg !== null)
+
+  // ── Past tab render ───────────────────────────────────────────────────────
+  const PastTab = () => (
+    <div style={{ flex: 1, overflowY: 'auto', padding: 24, backgroundColor: 'var(--bg-secondary)' }}>
+      <div style={{ maxWidth: 960, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 20 }}>
+
+        {/* Historical performance chart */}
+        {historicalData.length >= 2 && (
+          <SectionCard title="Historical Performance">
+            <ResponsiveContainer width="100%" height={220}>
+              <BarChart data={historicalData} margin={{ top: 16, right: 4, bottom: 32, left: 0 }}>
+                <CartesianGrid vertical={false} stroke={chart.grid} />
+                <XAxis
+                  dataKey="term"
+                  tick={{ fontSize: 11, fill: chart.text }}
+                  axisLine={false}
+                  tickLine={false}
+                  angle={-18}
+                  textAnchor="end"
+                  dy={4}
+                />
+                <YAxis
+                  domain={[0, 100]}
+                  tick={{ fontSize: 10, fill: chart.text }}
+                  tickFormatter={(v: number) => `${v}%`}
+                  axisLine={false}
+                  tickLine={false}
+                  width={32}
+                />
+                <Tooltip
+                  contentStyle={{ backgroundColor: chart.tooltipBg, border: `1px solid ${chart.tooltipBorder}`, borderRadius: 8, fontSize: 12, color: 'var(--text-primary)' }}
+                  formatter={(v: unknown) => [`${Number(v).toFixed(1)}%`, 'Avg grade']}
+                />
+                <Bar dataKey="avg" fill={chart.accent} radius={[4, 4, 0, 0]} maxBarSize={56}>
+                  <LabelList
+                    dataKey="avg"
+                    position="top"
+                    style={{ fontSize: 10, fill: chart.text }}
+                    formatter={(v: unknown) => `${Number(v).toFixed(0)}%`}
+                  />
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+            <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 8 }}>
+              Average grade across loaded past courses, oldest to newest.
+            </p>
+          </SectionCard>
+        )}
+
+        {/* Past courses grouped by term */}
+        {pastTermGroups.length === 0 ? (
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 48 }}>
+            <p style={{ color: 'var(--text-muted)', fontSize: 13 }}>No past courses found.</p>
+          </div>
+        ) : (
+          pastTermGroups.map((group) => (
+            <SectionCard key={group.termName} title={group.termName}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                <thead>
+                  <tr style={{ borderBottom: '1px solid var(--border-primary)' }}>
+                    {['Course', 'Final Grade', ''].map((h) => (
+                      <th key={h} style={{ padding: '6px 12px', textAlign: 'left', fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {group.courses.map((course) => {
+                    const ctx = courseContext[course.id]
+                    const isLoaded = ctx !== undefined
+                    const isLoading = loadingCourseId === course.id
+                    const { score, letter } = getEnrollmentGrade(ctx)
+                    return (
+                      <tr
+                        key={course.id}
+                        style={{ borderBottom: '1px solid var(--border-primary)', cursor: 'pointer', transition: 'background-color 0.12s' }}
+                        onClick={() => onNavigateToCourse(course.id)}
+                        onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.backgroundColor = 'var(--bg-tertiary)' }}
+                        onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.backgroundColor = '' }}
+                      >
+                        <td style={{ padding: '10px 12px' }}>
+                          <p style={{ fontWeight: 600, color: 'var(--text-primary)', fontSize: 13 }}>{course.course_code}</p>
+                          <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 1, maxWidth: 240, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{course.name}</p>
+                        </td>
+                        <td style={{ padding: '10px 12px' }}>
+                          {isLoaded ? (
+                            score !== null ? (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span style={{ fontWeight: 700, color: gradeColor(score), fontSize: 14 }}>{Math.round(score * 10) / 10}%</span>
+                                {letter && (
+                                  <span style={{ fontSize: 11, fontWeight: 600, backgroundColor: gradeBgColor(score), color: gradeColor(score), padding: '2px 6px', borderRadius: 4 }}>
+                                    {letter}
+                                  </span>
+                                )}
+                              </div>
+                            ) : letter ? (
+                              <span style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: 14 }}>{letter}</span>
+                            ) : (
+                              <span style={{ color: 'var(--text-muted)', fontSize: 13 }}>—</span>
+                            )
+                          ) : (
+                            <span style={{ color: 'var(--text-muted)', fontSize: 13 }}>Not loaded</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '10px 12px', textAlign: 'right' }}>
+                          {!isLoaded && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onLoadCourseContext?.(course)
+                              }}
+                              disabled={isLoading}
+                              style={{
+                                fontSize: 12, fontWeight: 600,
+                                padding: '4px 10px', borderRadius: 6,
+                                backgroundColor: 'var(--accent-soft)',
+                                color: 'var(--accent-primary)',
+                                border: '1px solid var(--accent-primary)',
+                                cursor: isLoading ? 'default' : 'pointer',
+                                opacity: isLoading ? 0.6 : 1,
+                              }}
+                            >
+                              {isLoading ? 'Loading…' : 'Load'}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </SectionCard>
+          ))
+        )}
+      </div>
+    </div>
+  )
+
+  // ── Active tab loading/error guards ───────────────────────────────────────
+  if (analyticsTab === 'past') {
+    return (
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <TabSwitcher tab={analyticsTab} onTabChange={setAnalyticsTab} hasPast={pastCourses.length > 0} />
+        <PastTab />
+      </div>
+    )
+  }
+
+  if (loading) return (
+    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <TabSwitcher tab={analyticsTab} onTabChange={setAnalyticsTab} hasPast={pastCourses.length > 0} />
+      <LoadingSkeleton />
+    </div>
+  )
+  if (error) return (
+    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <TabSwitcher tab={analyticsTab} onTabChange={setAnalyticsTab} hasPast={pastCourses.length > 0} />
+      <ErrorState message={error} />
+    </div>
+  )
   if (!analytics) return null
 
   // ── Derived summary totals ────────────────────────────────────────────────
@@ -453,11 +663,11 @@ export default function AnalyticsView({
 
   const gradeBarData = analytics
     .filter((c) => c.currentGradePercent !== null)
-    .map((c, idx) => ({
+    .map((c) => ({
       code: c.courseCode.length > 14 ? c.courseCode.slice(0, 14) : c.courseCode,
       grade: Math.round(c.currentGradePercent! * 10) / 10,
-      letter: letterGrade(c.currentGradePercent!),
-      color: courseColor(courses.findIndex((x) => x.id === c.courseId)),
+      label: c.currentGrade ?? '',
+      color: courseColor(activeCourses.findIndex((x) => x.id === c.courseId)),
     }))
 
   // ── Section 3: grade trend ────────────────────────────────────────────────
@@ -516,6 +726,8 @@ export default function AnalyticsView({
   const noData = analytics.every((c) => c.assignmentCount === 0)
 
   return (
+    <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <TabSwitcher tab={analyticsTab} onTabChange={setAnalyticsTab} hasPast={pastCourses.length > 0} />
     <div
       style={{
         flex: 1,
@@ -539,7 +751,7 @@ export default function AnalyticsView({
             Analytics
           </h2>
           <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 4 }}>
-            Performance overview across {courses.length} course{courses.length !== 1 ? 's' : ''}
+            Performance overview across {activeCourses.length} active course{activeCourses.length !== 1 ? 's' : ''}
             {noData && ' — open courses from the sidebar to load data'}
           </p>
         </div>
@@ -547,9 +759,9 @@ export default function AnalyticsView({
         {/* ── Section 1: Summary cards ─────────────────────────────────────── */}
         <div className="grid grid-cols-2 lg:grid-cols-4" style={{ gap: 16 }}>
           <SummaryCard
-            label="Overall GPA"
+            label="Avg Score"
             value={overallGpa !== null ? `${Math.round(overallGpa * 10) / 10}%` : '—'}
-            sub={overallGpa !== null ? letterGrade(overallGpa) : 'No grade data'}
+            sub={overallGpa !== null ? `across ${coursesWithGrade.length} course${coursesWithGrade.length !== 1 ? 's' : ''}` : 'No grade data'}
             valueColor={gradeColor(overallGpa)}
           />
           <SummaryCard
@@ -640,7 +852,7 @@ export default function AnalyticsView({
                     <Cell key={i} fill={entry.color} />
                   ))}
                   <LabelList
-                    dataKey="letter"
+                    dataKey="label"
                     position="right"
                     style={{ fontSize: 12, fontWeight: 600, fill: chart.text }}
                   />
@@ -683,8 +895,9 @@ export default function AnalyticsView({
                   iconType="circle"
                   iconSize={8}
                 />
-                {analytics.map((course, i) =>
-                  course.gradeTrend.length > 0 ? (
+                {analytics.map((course) => {
+                  const i = activeCourses.findIndex((x) => x.id === course.courseId)
+                  return course.gradeTrend.length > 0 ? (
                     <Line
                       key={course.courseId}
                       type="monotone"
@@ -695,8 +908,8 @@ export default function AnalyticsView({
                       activeDot={{ r: 5 }}
                       connectNulls
                     />
-                  ) : null,
-                )}
+                  ) : null
+                })}
               </LineChart>
             </ResponsiveContainer>
           </SectionCard>
@@ -876,11 +1089,11 @@ export default function AnalyticsView({
                 </tr>
               </thead>
               <tbody>
-                {analytics.map((course, i) => (
+                {analytics.map((course) => (
                   <CourseTableRow
                     key={course.courseId}
                     course={course}
-                    color={courseColor(i)}
+                    color={courseColor(activeCourses.findIndex((x) => x.id === course.courseId))}
                     onClick={() => onNavigateToCourse(course.courseId)}
                   />
                 ))}
@@ -892,6 +1105,47 @@ export default function AnalyticsView({
           </p>
         </SectionCard>
       </div>
+    </div>
+    </div>
+  )
+}
+
+// ── Tab switcher ──────────────────────────────────────────────────────────────
+
+function TabSwitcher({
+  tab,
+  onTabChange,
+  hasPast,
+}: {
+  tab: 'active' | 'past'
+  onTabChange: (t: 'active' | 'past') => void
+  hasPast: boolean
+}) {
+  if (!hasPast) return null
+  return (
+    <div
+      className="shrink-0 flex items-center gap-1 px-4"
+      style={{ borderBottom: '1px solid var(--border-primary)', backgroundColor: 'var(--bg-primary)', height: 44 }}
+    >
+      {(['active', 'past'] as const).map((t) => (
+        <button
+          key={t}
+          onClick={() => onTabChange(t)}
+          style={{
+            fontSize: 13,
+            fontWeight: 600,
+            padding: '0 14px',
+            height: '100%',
+            borderBottom: tab === t ? '2px solid var(--accent-primary)' : '2px solid transparent',
+            color: tab === t ? 'var(--accent-primary)' : 'var(--text-muted)',
+            transition: 'color 0.12s',
+            background: 'none',
+            cursor: 'pointer',
+          }}
+        >
+          {t === 'active' ? 'Active Courses' : 'Past Courses'}
+        </button>
+      ))}
     </div>
   )
 }

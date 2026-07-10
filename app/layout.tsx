@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 })
 
 export const metadata: Metadata = {
-  title: 'Canvas AI',
+  title: 'Canvas Amigo',
   description: 'Your AI-powered study assistant',
 }
 

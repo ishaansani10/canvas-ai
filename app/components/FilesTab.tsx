@@ -26,10 +26,21 @@ type FileItem = {
 
 type BreadcrumbEntry = { id: number; name: string }
 
+type SyllabusData = {
+  syllabusSource: 'syllabus_body' | 'page' | 'file' | 'module' | 'not_found'
+  syllabusHtml?: string
+  syllabusText?: string
+  syllabusFileName?: string
+  syllabusFileUrl?: string
+  syllabusContentType?: string
+  syllabusSearched: boolean
+}
+
 type Props = {
   canvasUrl: string
   token: string
   courseId: number
+  syllabusData?: SyllabusData | null
 }
 
 // ── Formatting ────────────────────────────────────────────────────────────────
@@ -149,6 +160,102 @@ function EmptyIcon() {
       <line x1="20" y1="32" x2="32" y2="32" stroke="var(--text-muted)" strokeWidth="2" strokeLinecap="round" />
       <line x1="22" y1="36.5" x2="30" y2="36.5" stroke="var(--text-muted)" strokeWidth="2" strokeLinecap="round" />
     </svg>
+  )
+}
+
+// ── SyllabusCard ──────────────────────────────────────────────────────────────
+
+type SyllabusCardProps = {
+  data: SyllabusData
+  onDownload: () => void
+  onPreview: () => void
+}
+
+function SyllabusCard({ data, onDownload, onPreview }: SyllabusCardProps) {
+  const ct = (data.syllabusContentType ?? '').toLowerCase()
+  const name = (data.syllabusFileName ?? '').toLowerCase()
+  const isPdf = ct.includes('pdf') || name.endsWith('.pdf')
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        padding: '12px 16px',
+        marginBottom: 16,
+        backgroundColor: 'var(--accent-soft)',
+        border: '1px solid var(--accent-primary)',
+        borderLeft: '3px solid var(--accent-primary)',
+        borderRadius: 'var(--radius-xl)',
+      }}
+    >
+      <span style={{ fontSize: 20, flexShrink: 0 }}>📄</span>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <p style={{ fontSize: 11, fontWeight: 600, color: 'var(--accent-primary)', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+          Course Syllabus
+        </p>
+        <p
+          style={{ fontSize: 13, color: 'var(--text-primary)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+        >
+          {data.syllabusFileName}
+        </p>
+      </div>
+      <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+        {isPdf && (
+          <button
+            onClick={onPreview}
+            title="Preview"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 5,
+              height: 30,
+              paddingLeft: 10,
+              paddingRight: 10,
+              borderRadius: 'var(--radius-md)',
+              border: '1px solid var(--accent-primary)',
+              cursor: 'pointer',
+              fontSize: 12,
+              fontWeight: 500,
+              color: 'var(--accent-primary)',
+              background: 'transparent',
+              transition: 'background-color 0.12s ease',
+            }}
+            onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'var(--accent-soft)' }}
+            onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'transparent' }}
+          >
+            <EyeIcon />
+            Preview
+          </button>
+        )}
+        <button
+          onClick={onDownload}
+          title="Download"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 5,
+            height: 30,
+            paddingLeft: 10,
+            paddingRight: 10,
+            borderRadius: 'var(--radius-md)',
+            border: '1px solid var(--accent-primary)',
+            cursor: 'pointer',
+            fontSize: 12,
+            fontWeight: 500,
+            color: 'var(--accent-primary)',
+            background: 'transparent',
+            transition: 'background-color 0.12s ease',
+          }}
+          onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = 'var(--accent-soft)' }}
+          onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'transparent' }}
+        >
+          <DownloadIcon />
+          Download
+        </button>
+      </div>
+    </div>
   )
 }
 
@@ -324,7 +431,7 @@ function SkeletonRows() {
 
 // ── FilesTab ──────────────────────────────────────────────────────────────────
 
-export default function FilesTab({ canvasUrl, token, courseId }: Props) {
+export default function FilesTab({ canvasUrl, token, courseId, syllabusData }: Props) {
   const [allFolders, setAllFolders]         = useState<FolderItem[]>([])
   const [files, setFiles]                   = useState<FileItem[]>([])
   const [loading, setLoading]               = useState(true)
@@ -485,6 +592,35 @@ export default function FilesTab({ canvasUrl, token, courseId }: Props) {
     setPreviewLoading(false)
   }
 
+  // ── Syllabus download / preview ──────────────────────────────────────────────
+
+  function makeSyllabusFileItem(): FileItem | null {
+    if (!syllabusData?.syllabusFileUrl || !syllabusData.syllabusFileName) return null
+    const ct = syllabusData.syllabusContentType ?? ''
+    const name = syllabusData.syllabusFileName.toLowerCase()
+    const mimeClass = (ct.includes('pdf') || name.endsWith('.pdf')) ? 'pdf' : 'doc'
+    return {
+      id: -1,
+      display_name: syllabusData.syllabusFileName,
+      filename: syllabusData.syllabusFileName,
+      'content-type': ct,
+      size: 0,
+      updated_at: new Date().toISOString(),
+      url: syllabusData.syllabusFileUrl,
+      mime_class: mimeClass,
+    }
+  }
+
+  function handleSyllabusDownload() {
+    const item = makeSyllabusFileItem()
+    if (item) handleDownload(item)
+  }
+
+  function handleSyllabusPreview() {
+    const item = makeSyllabusFileItem()
+    if (item) handlePreview(item)
+  }
+
   // ── Derived ─────────────────────────────────────────────────────────────────
 
   const q = search.toLowerCase()
@@ -576,6 +712,15 @@ export default function FilesTab({ canvasUrl, token, courseId }: Props) {
 
       {/* ── Content ────────────────────────────────────────────────────────── */}
       <div className="flex-1 overflow-y-auto px-6 py-5">
+
+        {/* Pinned syllabus card */}
+        {syllabusData?.syllabusSource === 'file' && syllabusData.syllabusFileName && syllabusData.syllabusFileUrl && (
+          <SyllabusCard
+            data={syllabusData}
+            onDownload={handleSyllabusDownload}
+            onPreview={handleSyllabusPreview}
+          />
+        )}
 
         {/* Error banner */}
         {error && !loading && (

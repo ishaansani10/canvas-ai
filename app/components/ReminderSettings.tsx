@@ -28,8 +28,6 @@ type Props = {
 
 type ReminderPrefs = {
   browserEnabled: boolean
-  emailEnabled: boolean
-  email: string
   timings: string[]
 }
 
@@ -45,10 +43,11 @@ type FlatAssignment = {
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-const PREFS_KEY = 'reminder_prefs'
+const PREFS_KEY = 'canvas_amigo_reminder_prefs'
+const OLD_PREFS_KEY = 'reminder_prefs'
 const NOTIFIED_PREFIX = 'notified_'
-const CHECK_INTERVAL_MS = 5 * 60 * 1000 // 5 minutes
-const WINDOW_MS = 5 * 60 * 1000         // ±5-minute fire window
+const CHECK_INTERVAL_MS = 5 * 60 * 1000
+const WINDOW_MS = 5 * 60 * 1000
 
 const TIMINGS = [
   { value: '1h',  label: '1 hour before',  ms: 3_600_000 },
@@ -60,8 +59,6 @@ const TIMINGS = [
 
 const DEFAULT_PREFS: ReminderPrefs = {
   browserEnabled: false,
-  emailEnabled: false,
-  email: '',
   timings: ['1d'],
 }
 
@@ -88,7 +85,7 @@ function extractAssignments(
       if (isSubmitted) continue
       const dueAt = raw.due_at as string | null
       const days = daysUntil(dueAt)
-      if (days !== null && days < 0) continue // skip past-due
+      if (days !== null && days < 0) continue
       result.push({
         id: raw.id as number,
         name: raw.name as string,
@@ -105,8 +102,20 @@ function extractAssignments(
 
 function loadPrefs(): ReminderPrefs {
   try {
+    // One-time migration from old key
+    const old = localStorage.getItem(OLD_PREFS_KEY)
+    if (old && !localStorage.getItem(PREFS_KEY)) {
+      localStorage.setItem(PREFS_KEY, old)
+      localStorage.removeItem(OLD_PREFS_KEY)
+    }
     const raw = localStorage.getItem(PREFS_KEY)
-    if (raw) return { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<ReminderPrefs>) }
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ReminderPrefs> & Record<string, unknown>
+      return {
+        browserEnabled: parsed.browserEnabled ?? DEFAULT_PREFS.browserEnabled,
+        timings: Array.isArray(parsed.timings) ? parsed.timings : DEFAULT_PREFS.timings,
+      }
+    }
   } catch { /* ignore */ }
   return { ...DEFAULT_PREFS }
 }
@@ -115,16 +124,12 @@ function savePrefs(prefs: ReminderPrefs) {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)) } catch { /* ignore */ }
 }
 
-function notificationKey(assignmentId: number, timing: string) {
-  return `${NOTIFIED_PREFIX}${assignmentId}_${timing}`
-}
-
 function wasNotified(assignmentId: number, timing: string): boolean {
-  try { return !!localStorage.getItem(notificationKey(assignmentId, timing)) } catch { return false }
+  try { return !!localStorage.getItem(`${NOTIFIED_PREFIX}${assignmentId}_${timing}`) } catch { return false }
 }
 
 function markNotified(assignmentId: number, timing: string) {
-  try { localStorage.setItem(notificationKey(assignmentId, timing), '1') } catch { /* ignore */ }
+  try { localStorage.setItem(`${NOTIFIED_PREFIX}${assignmentId}_${timing}`, '1') } catch { /* ignore */ }
 }
 
 // ── Toggle switch ─────────────────────────────────────────────────────────────
@@ -167,13 +172,10 @@ function Toggle({ on, onChange }: { on: boolean; onChange: (v: boolean) => void 
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export default function ReminderSettings({ profile, courses, courseContext }: Props) {
+export default function ReminderSettings({ profile: _profile, courses, courseContext }: Props) {
   const [panelOpen, setPanelOpen] = useState(false)
   const [prefs, setPrefs] = useState<ReminderPrefs>(DEFAULT_PREFS)
   const [browserPermission, setBrowserPermission] = useState<NotificationPermission>('default')
-  const [sending, setSending] = useState(false)
-  const [testSent, setTestSent] = useState(false)
-  const [testError, setTestError] = useState<string | null>(null)
   const [savedIndicator, setSavedIndicator] = useState(false)
   const panelRef = useRef<HTMLDivElement>(null)
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -184,12 +186,11 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
 
   useEffect(() => {
     const loaded = loadPrefs()
-    if (profile?.email && !loaded.email) loaded.email = profile.email ?? ''
     setPrefs(loaded)
     if (typeof Notification !== 'undefined') {
       setBrowserPermission(Notification.permission)
     }
-  }, [profile?.email])
+  }, [])
 
   // ── Close panel on outside click / Escape ────────────────────────────────────
 
@@ -215,9 +216,9 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
 
   const checkAndNotify = useCallback(() => {
     const p = prefsRef.current
-    if (!p.browserEnabled && !p.emailEnabled) return
+    if (!p.browserEnabled) return
     if (typeof Notification === 'undefined') return
-    if (p.browserEnabled && Notification.permission !== 'granted') return
+    if (Notification.permission !== 'granted') return
 
     const now = Date.now()
     const assignments = extractAssignments(courses, courseContext)
@@ -236,36 +237,12 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
 
         markNotified(a.id, timing.value)
 
-        // Browser notification
-        if (p.browserEnabled && Notification.permission === 'granted') {
-          try {
-            new Notification('Canvas AI', {
-              body: `${timing.label}: ${a.name} (${a.courseCode})`,
-              icon: '/favicon.ico',
-            })
-          } catch { /* ignore */ }
-        }
-
-        // Email notification
-        if (p.emailEnabled && p.email) {
-          fetch('/api/reminders/email', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              to: p.email,
-              reminderType: 'reminder',
-              assignments: assignments
-                .filter((x) => x.daysUntil !== null && x.daysUntil >= 0 && x.daysUntil <= 7)
-                .map((x) => ({
-                  name: x.name,
-                  courseName: x.courseName,
-                  due_at: x.due_at,
-                  points_possible: x.points_possible,
-                  daysUntil: x.daysUntil ?? 0,
-                })),
-            }),
-          }).catch(() => { /* non-critical */ })
-        }
+        try {
+          new Notification('Canvas Amigo', {
+            body: `${timing.label}: ${a.name} (${a.courseCode})`,
+            icon: '/favicon.ico',
+          })
+        } catch { /* ignore */ }
       }
     }
   }, [courses, courseContext])
@@ -273,18 +250,15 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
   useEffect(() => {
     if (intervalRef.current) clearInterval(intervalRef.current)
 
-    if (
-      (prefs.browserEnabled && browserPermission === 'granted') ||
-      prefs.emailEnabled
-    ) {
-      checkAndNotify() // immediate check on enable or mount
+    if (prefs.browserEnabled && browserPermission === 'granted') {
+      checkAndNotify()
       intervalRef.current = setInterval(checkAndNotify, CHECK_INTERVAL_MS)
     }
 
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
-  }, [prefs.browserEnabled, prefs.emailEnabled, browserPermission, checkAndNotify])
+  }, [prefs.browserEnabled, browserPermission, checkAndNotify])
 
   // ── Handlers ─────────────────────────────────────────────────────────────────
 
@@ -313,40 +287,6 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
     }))
   }
 
-  async function handleTestEmail() {
-    if (!prefs.email) return
-    setSending(true)
-    setTestSent(false)
-    setTestError(null)
-    try {
-      const assignments = extractAssignments(courses, courseContext)
-      const res = await fetch('/api/reminders/email', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          to: prefs.email,
-          reminderType: 'test',
-          assignments: assignments
-            .filter((a) => a.daysUntil !== null && a.daysUntil >= 0 && a.daysUntil <= 7)
-            .map((a) => ({
-              name: a.name,
-              courseName: a.courseName,
-              due_at: a.due_at,
-              points_possible: a.points_possible,
-              daysUntil: a.daysUntil ?? 0,
-            })),
-        }),
-      })
-      const data = await res.json() as { success?: boolean; error?: string }
-      if (!res.ok || data.error) throw new Error(data.error ?? 'Failed')
-      setTestSent(true)
-    } catch (e) {
-      setTestError(e instanceof Error ? e.message : 'Failed to send')
-    } finally {
-      setSending(false)
-    }
-  }
-
   function handleSave() {
     savePrefs(prefs)
     setSavedIndicator(true)
@@ -359,18 +299,6 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
   const hasUrgent = assignments.some((a) => a.daysUntil !== null && a.daysUntil <= 1)
 
   // ── Render ────────────────────────────────────────────────────────────────────
-
-  const inputStyle: React.CSSProperties = {
-    width: '100%',
-    padding: '7px 10px',
-    borderRadius: 7,
-    border: '1px solid var(--border-primary)',
-    backgroundColor: 'var(--bg-input)',
-    color: 'var(--text-primary)',
-    fontSize: 13,
-    outline: 'none',
-    boxSizing: 'border-box',
-  }
 
   return (
     <div ref={panelRef} style={{ position: 'relative' }}>
@@ -400,7 +328,6 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
           <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
           <path d="M13.73 21a2 2 0 0 1-3.46 0" />
         </svg>
-        {/* Urgency dot */}
         {hasUrgent && (
           <span
             style={{
@@ -424,7 +351,7 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
             position: 'absolute',
             top: 'calc(100% + 8px)',
             right: 0,
-            width: 340,
+            width: 320,
             maxWidth: 'calc(100vw - 16px)',
             backgroundColor: 'var(--bg-card)',
             border: '1px solid var(--border-primary)',
@@ -464,26 +391,53 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
             </button>
           </div>
 
-          <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 20, maxHeight: 480, overflowY: 'auto' }}>
+          <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12, maxHeight: 480, overflowY: 'auto' }}>
 
-            {/* ── Section 1: Browser notifications ─────────────────────────── */}
+            {/* ── Browser notifications section ─────────────────────────────── */}
             <div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
                 <div>
                   <p style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
                     Browser Notifications
                   </p>
                   <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '2px 0 0' }}>
-                    Works while this tab is open
+                    Get notified before deadlines
                   </p>
                 </div>
-                <Toggle
-                  on={prefs.browserEnabled}
-                  onChange={handleBrowserToggle}
-                />
+                <Toggle on={prefs.browserEnabled} onChange={handleBrowserToggle} />
               </div>
 
-              {/* Permission status */}
+              {/* Helper text */}
+              <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '0 0 10px', lineHeight: 1.5 }}>
+                Keep this tab open or pinned for reminders to fire. Notifications are sent by your browser, not by email.
+              </p>
+
+              {/* Denied warning card */}
+              {browserPermission === 'denied' && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    backgroundColor: 'rgba(239,68,68,0.08)',
+                    border: '1px solid rgba(239,68,68,0.25)',
+                    marginBottom: 10,
+                  }}
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ef4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, marginTop: 1 }}>
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="12" y1="8" x2="12" y2="12" />
+                    <line x1="12" y1="16" x2="12.01" y2="16" />
+                  </svg>
+                  <p style={{ fontSize: 12, color: '#ef4444', margin: 0, lineHeight: 1.5 }}>
+                    Notifications are blocked. Click the lock icon in your browser&apos;s address bar and allow notifications for this site.
+                  </p>
+                </div>
+              )}
+
+              {/* Enabled confirmation */}
               {prefs.browserEnabled && browserPermission === 'granted' && (
                 <p style={{ fontSize: 12, color: 'var(--color-success)', margin: '0 0 10px', display: 'flex', alignItems: 'center', gap: 4 }}>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
@@ -492,105 +446,10 @@ export default function ReminderSettings({ profile, courses, courseContext }: Pr
                   Browser notifications enabled
                 </p>
               )}
-              {browserPermission === 'denied' && (
-                <p style={{ fontSize: 12, color: 'var(--color-error)', margin: '0 0 10px' }}>
-                  Notifications blocked — enable them in your browser settings
-                </p>
-              )}
 
               {/* Timing checkboxes */}
               {prefs.browserEnabled && browserPermission === 'granted' && (
                 <TimingCheckboxes timings={prefs.timings} onToggle={handleTimingToggle} />
-              )}
-            </div>
-
-            <div style={{ height: 1, backgroundColor: 'var(--border-primary)' }} />
-
-            {/* ── Section 2: Email reminders ────────────────────────────────── */}
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-                <div>
-                  <p style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', margin: 0 }}>
-                    Email Reminders
-                  </p>
-                  <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '2px 0 0' }}>
-                    Sent via Resend
-                  </p>
-                </div>
-                <Toggle
-                  on={prefs.emailEnabled}
-                  onChange={(v) => setPrefs((p) => ({ ...p, emailEnabled: v }))}
-                />
-              </div>
-
-              {prefs.emailEnabled && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div>
-                    <label style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>
-                      SEND REMINDERS TO
-                    </label>
-                    <input
-                      type="email"
-                      value={prefs.email}
-                      onChange={(e) => {
-                        setPrefs((p) => ({ ...p, email: e.target.value }))
-                        setTestSent(false)
-                        setTestError(null)
-                      }}
-                      placeholder="your@email.com"
-                      style={inputStyle}
-                    />
-                  </div>
-
-                  <TimingCheckboxes timings={prefs.timings} onToggle={handleTimingToggle} />
-
-                  {/* Test email */}
-                  <div>
-                    <button
-                      onClick={handleTestEmail}
-                      disabled={sending || !prefs.email.includes('@')}
-                      style={{
-                        width: '100%',
-                        padding: '7px 12px',
-                        borderRadius: 7,
-                        border: '1px solid var(--border-primary)',
-                        backgroundColor: 'var(--bg-secondary)',
-                        color: sending || !prefs.email.includes('@') ? 'var(--text-muted)' : 'var(--text-secondary)',
-                        fontSize: 12,
-                        fontWeight: 500,
-                        cursor: sending || !prefs.email.includes('@') ? 'not-allowed' : 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 5,
-                      }}
-                    >
-                      {sending ? (
-                        <>
-                          <svg className="animate-spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                            <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-                          </svg>
-                          Sending…
-                        </>
-                      ) : (
-                        'Send a test email'
-                      )}
-                    </button>
-                    {testSent && (
-                      <p style={{ fontSize: 12, color: 'var(--color-success)', marginTop: 5, display: 'flex', alignItems: 'center', gap: 4 }}>
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-                          <polyline points="20 6 9 17 4 12" />
-                        </svg>
-                        Email sent! Check your inbox
-                      </p>
-                    )}
-                    {testError && (
-                      <p style={{ fontSize: 12, color: 'var(--color-error)', marginTop: 5 }}>
-                        {testError}
-                      </p>
-                    )}
-                  </div>
-                </div>
               )}
             </div>
           </div>

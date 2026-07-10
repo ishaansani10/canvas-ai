@@ -2,15 +2,29 @@
 
 import { useState } from 'react'
 import AnalyticsView from './AnalyticsView'
+import AnnouncementsView, { type AnnouncementsCache } from './AnnouncementsView'
 import CalendarView from './CalendarView'
-import ChatInterface, { type CourseTab, type Message } from './ChatInterface'
+import ChatInterface, { type CourseTab } from './ChatInterface'
 import ReminderSettings from './ReminderSettings'
 import ThemeToggle from './ThemeToggle'
 import TodoView from './TodoView'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-type Course = { id: number; name: string; course_code: string }
+type Term = {
+  id: number
+  name: string
+  start_at: string | null
+  end_at: string | null
+}
+
+type Course = {
+  id: number
+  name: string
+  course_code: string
+  enrollment_state: 'active' | 'completed'
+  term?: Term
+}
 
 type Profile = {
   id: number
@@ -26,9 +40,10 @@ type CourseContext = {
   announcements: unknown | null
   modules: unknown | null
   enrollment: unknown | null
+  syllabusData?: unknown
 }
 
-type AppSection = 'course' | 'calendar' | 'todo' | 'analytics'
+type AppSection = 'course' | 'calendar' | 'todo' | 'analytics' | 'announcements'
 
 type Props = {
   courses: Course[]
@@ -38,20 +53,17 @@ type Props = {
   courseContext: Record<number, CourseContext>
   sidebarOpen: boolean
   onCourseSelect: (course: Course) => void
+  onLoadCourseContext: (course: Course) => void
   onSidebarToggle: () => void
   onSidebarClose: () => void
   onRefresh: () => void
-  chatHistory: Record<number, Message[]>
-  onHistoryUpdate: (courseId: number, messages: Message[]) => void
   sessionExpired: boolean
   failedCourses: Record<number, boolean>
   onReconnect: () => void
   onRetryCourseFetch: (course: Course) => void
   overviewMode: boolean
   loadingOverview: boolean
-  overviewHistory: Message[]
   onOverviewSelect: () => void
-  onOverviewHistoryUpdate: (messages: Message[]) => void
   canvasUrl: string
   token: string
 }
@@ -64,11 +76,31 @@ function getGradeDot(context: CourseContext | undefined): { hex: string; title: 
   if (!entry || typeof entry !== 'object') return { hex: 'var(--text-muted)', title: 'No grade data' }
   const grades = (entry as Record<string, unknown>).grades
   if (!grades || typeof grades !== 'object') return { hex: 'var(--text-muted)', title: 'No grade data' }
-  const score = (grades as Record<string, unknown>).current_score
-  if (typeof score !== 'number') return { hex: 'var(--text-muted)', title: 'No grade data' }
-  if (score >= 90) return { hex: 'var(--color-success)', title: `${score}% — A` }
-  if (score >= 70) return { hex: 'var(--color-warning)', title: `${score}% — B or C` }
-  return { hex: 'var(--color-error)', title: `${score}% — D or F` }
+  const g = grades as Record<string, unknown>
+  const letter = typeof g.current_grade === 'string' ? g.current_grade : null
+  const score = typeof g.current_score === 'number' ? g.current_score : null
+
+  if (letter) {
+    const title = score !== null ? `${score}% — ${letter}` : letter
+    const up = letter.toUpperCase()
+    if (up === 'A' || up === 'A+' || up === 'A-') return { hex: 'var(--color-success)', title }
+    if (up === 'B+' || up === 'B' || up === 'B-') return { hex: '#2563eb', title }
+    if (up.startsWith('C')) return { hex: 'var(--color-warning)', title }
+    if (up.startsWith('D')) return { hex: 'var(--color-warning)', title }
+    if (up === 'F') return { hex: 'var(--color-error)', title }
+    if (up === 'PASS' || up === 'COMPLETE') return { hex: 'var(--color-success)', title }
+    if (up === 'FAIL' || up === 'INCOMPLETE' || up === 'NO_PASS') return { hex: 'var(--color-error)', title }
+  }
+
+  if (score !== null) {
+    const title = letter ? `${score}% — ${letter}` : `${score}%`
+    if (score >= 90) return { hex: 'var(--color-success)', title }
+    if (score >= 80) return { hex: '#2563eb', title }
+    if (score >= 70) return { hex: 'var(--color-warning)', title }
+    return { hex: 'var(--color-error)', title }
+  }
+
+  return { hex: 'var(--text-muted)', title: 'No grade data' }
 }
 
 function Spinner() {
@@ -121,36 +153,22 @@ const BOTTOM_NAV: { id: Exclude<AppSection, 'course'>; label: string; icon: Reac
       </svg>
     ),
   },
+  {
+    id: 'announcements',
+    label: 'Announcements',
+    icon: (
+      <svg width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+        <path d="M22 10.5V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2h12.5" />
+        <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+        <path d="M18 14v4" />
+        <path d="M18 22v.01" />
+        <circle cx="18" cy="19" r="1" fill="currentColor" stroke="none" />
+      </svg>
+    ),
+  },
 ]
 
-// ── Global view placeholder ───────────────────────────────────────────────────
-
-const SECTION_META: Record<Exclude<AppSection, 'course'>, { title: string; description: string }> = {
-  calendar:  { title: 'Calendar',  description: 'View all your upcoming deadlines in one place.' },
-  todo:      { title: 'To-Do',     description: 'Track tasks and assignments across all your courses.' },
-  analytics: { title: 'Analytics', description: 'Insights into your grades and academic performance.' },
-}
-
-function SectionPlaceholder({ section }: { section: Exclude<AppSection, 'course'> }) {
-  const { title, description } = SECTION_META[section]
-  return (
-    <div className="flex-1 flex flex-col items-center justify-center gap-3 text-center p-8">
-      <div
-        className="flex items-center justify-center rounded-full mb-1"
-        style={{
-          width: 52,
-          height: 52,
-          background: 'var(--bg-tertiary)',
-        }}
-      >
-        {BOTTOM_NAV.find((n) => n.id === section)?.icon}
-      </div>
-      <p className="font-semibold text-content-primary" style={{ fontSize: 18 }}>{title}</p>
-      <p className="text-content-muted" style={{ fontSize: 13 }}>{description}</p>
-      <p className="text-content-muted" style={{ fontSize: 12, marginTop: 4 }}>Coming soon</p>
-    </div>
-  )
-}
+const ACTIVE_ONLY_SECTIONS: AppSection[] = ['calendar', 'todo', 'announcements']
 
 // ── Dashboard ─────────────────────────────────────────────────────────────────
 
@@ -162,20 +180,17 @@ export default function Dashboard({
   courseContext,
   sidebarOpen,
   onCourseSelect,
+  onLoadCourseContext,
   onSidebarToggle,
   onSidebarClose,
   onRefresh,
-  chatHistory,
-  onHistoryUpdate,
   sessionExpired,
   failedCourses,
   onReconnect,
   onRetryCourseFetch,
   overviewMode,
   loadingOverview,
-  overviewHistory,
   onOverviewSelect,
-  onOverviewHistoryUpdate,
   canvasUrl,
   token,
 }: Props) {
@@ -183,17 +198,55 @@ export default function Dashboard({
   const [activeSection, setActiveSection] = useState<AppSection>('course')
   const [courseTabMap, setCourseTabMap] = useState<Record<number, CourseTab>>({})
   const [pendingChatMessage, setPendingChatMessage] = useState<string | null>(null)
+  const [announcementsCache, setAnnouncementsCache] = useState<AnnouncementsCache | null>(null)
+  const [pastCoursesOpen, setPastCoursesOpen] = useState(false)
+
+  const activeCourses = courses.filter((c) => c.enrollment_state === 'active')
+  const pastCourses = courses.filter((c) => c.enrollment_state === 'completed')
+
+  // Active contexts only for overview
+  const activeContexts: Record<number, CourseContext> = {}
+  for (const c of activeCourses) {
+    if (courseContext[c.id] !== undefined) activeContexts[c.id] = courseContext[c.id]
+  }
+
+  const announcementsUnreadCount = announcementsCache
+    ? announcementsCache.items.filter((a) => a.read_state === 'unread').length
+    : 0
 
   const isLoadingSelected = selectedCourseId !== null && loadingCourseId === selectedCourseId
   const selectedCourse = courses.find((c) => c.id === selectedCourseId) ?? null
   const selectedContext = selectedCourseId !== null ? courseContext[selectedCourseId] : undefined
   const showChat = selectedCourse !== null && selectedContext !== undefined && !isLoadingSelected
 
-  const filteredCourses = courses.filter(
+  const filteredActive = activeCourses.filter(
     (c) =>
-      c.course_code.toLowerCase().includes(search.toLowerCase()) ||
-      c.name.toLowerCase().includes(search.toLowerCase()),
+      (c.course_code ?? '').toLowerCase().includes(search.toLowerCase()) ||
+      (c.name ?? '').toLowerCase().includes(search.toLowerCase()),
   )
+  const filteredPast = pastCourses.filter(
+    (c) =>
+      (c.course_code ?? '').toLowerCase().includes(search.toLowerCase()) ||
+      (c.name ?? '').toLowerCase().includes(search.toLowerCase()),
+  )
+
+  // Group past courses by term, sorted newest-first
+  const pastTermGroups: { key: string; termName: string; courses: Course[] }[] = []
+  {
+    const termMap = new Map<string, { termName: string; courses: Course[]; start_at: string | null }>()
+    for (const c of filteredPast) {
+      const key = c.term ? String(c.term.id) : '__no_term__'
+      const name = c.term?.name ?? 'Other Courses'
+      if (!termMap.has(key)) termMap.set(key, { termName: name, courses: [], start_at: c.term?.start_at ?? null })
+      termMap.get(key)!.courses.push(c)
+    }
+    const sorted = Array.from(termMap.entries()).sort((a, b) => {
+      const aMs = a[1].start_at ? new Date(a[1].start_at).getTime() : 0
+      const bMs = b[1].start_at ? new Date(b[1].start_at).getTime() : 0
+      return bMs - aMs
+    })
+    for (const [key, v] of sorted) pastTermGroups.push({ key, termName: v.termName, courses: v.courses })
+  }
 
   function handleCourseClick(course: Course) {
     setActiveSection('course')
@@ -232,6 +285,80 @@ export default function Dashboard({
   }
 
   const isOverviewActive = overviewMode && activeSection === 'course'
+  const showActiveOnlyBanner =
+    selectedCourse?.enrollment_state === 'completed' &&
+    ACTIVE_ONLY_SECTIONS.includes(activeSection)
+
+  // ── Sidebar course item (reused for active & past) ──────────────────────────
+  function renderCourseItem(course: Course, isPast = false) {
+    const isSelected = activeSection === 'course' && selectedCourseId === course.id
+    const isLoading = loadingCourseId === course.id
+    const isFailed = failedCourses[course.id] === true
+    const dot = getGradeDot(courseContext[course.id])
+
+    if (isFailed) {
+      return (
+        <li key={course.id}>
+          <button
+            onClick={() => onRetryCourseFetch(course)}
+            className="w-full text-left rounded-[var(--radius-md)] transition-colors"
+            style={{ padding: '10px 12px' }}
+            onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.backgroundColor = 'var(--bg-tertiary)' }}
+            onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.backgroundColor = '' }}
+          >
+            <p className="font-semibold uppercase text-content-secondary truncate" style={{ fontSize: 12 }}>
+              {course.course_code}
+            </p>
+            <p className="truncate" style={{ fontSize: 11, color: 'var(--color-warning)', marginTop: 2 }}>
+              Failed to load — retry
+            </p>
+          </button>
+        </li>
+      )
+    }
+
+    return (
+      <li key={course.id} style={isPast ? { opacity: 0.8 } : undefined}>
+        <button
+          onClick={() => handleCourseClick(course)}
+          className="w-full text-left rounded-[var(--radius-md)]"
+          style={
+            isSelected
+              ? { padding: '10px 9px', marginLeft: -3, paddingLeft: 9, borderLeft: '3px solid var(--accent-primary)', backgroundColor: 'var(--accent-soft)' }
+              : { padding: '10px 12px', transition: 'background-color 0.12s ease' }
+          }
+          onMouseEnter={(e) => { if (!isSelected) (e.currentTarget as HTMLElement).style.backgroundColor = 'var(--bg-tertiary)' }}
+          onMouseLeave={(e) => { if (!isSelected) (e.currentTarget as HTMLElement).style.backgroundColor = '' }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <p
+              className="font-semibold uppercase truncate"
+              style={{ fontSize: 12, color: isSelected ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
+            >
+              {course.course_code}
+            </p>
+            <div className="shrink-0">
+              {isLoading ? (
+                <svg className="spinner-pulse text-content-muted" xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="none" viewBox="0 0 24 24">
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                </svg>
+              ) : isPast ? (
+                <span style={{ fontSize: 9, fontWeight: 600, color: 'var(--text-muted)', letterSpacing: '0.04em' }}>
+                  DONE
+                </span>
+              ) : (
+                <span className="block rounded-full" style={{ width: 8, height: 8, backgroundColor: dot.hex }} title={dot.title} />
+              )}
+            </div>
+          </div>
+          <p className="text-content-primary truncate" style={{ fontSize: 13, marginTop: 2 }}>
+            {course.name}
+          </p>
+        </button>
+      </li>
+    )
+  }
 
   return (
     <div className="h-screen flex flex-col bg-surface-primary overflow-hidden">
@@ -269,7 +396,7 @@ export default function Dashboard({
               <path d="M10.394 2.08a1 1 0 00-.788 0l-7 3a1 1 0 000 1.84L5.25 8.051a.999.999 0 01.356-.257l4-1.714a1 1 0 11.788 1.838L7.667 9.088l1.94.831a1 1 0 00.787 0l7-3a1 1 0 000-1.838l-7-3zM3.31 9.397L5 10.12v4.102a8.969 8.969 0 00-1.05-.174 1 1 0 01-.89-.89 11.115 11.115 0 01.25-3.762zM9.3 16.573A9.026 9.026 0 007 14.935v-3.957l1.818.78a3 3 0 002.364 0l5.508-2.361a11.026 11.026 0 01.25 3.762 1 1 0 01-.89.89 8.968 8.968 0 00-5.35 2.524 1 1 0 01-1.4 0zM6 18a1 1 0 001-1v-2.065a8.935 8.935 0 00-2-.712V17a1 1 0 001 1z" />
             </svg>
           </div>
-          <span className="text-content-primary font-semibold" style={{ fontSize: 16 }}>Canvas AI</span>
+          <span className="text-content-primary font-semibold" style={{ fontSize: 16 }}>Canvas Amigo</span>
         </div>
 
         {/* Right */}
@@ -288,7 +415,7 @@ export default function Dashboard({
             </div>
           )}
           <ThemeToggle />
-          <ReminderSettings profile={profile} courses={courses} courseContext={courseContext} />
+          <ReminderSettings profile={profile} courses={activeCourses} courseContext={courseContext} />
           {profile && (
             <span
               className="text-content-secondary hidden sm:block"
@@ -401,87 +528,82 @@ export default function Dashboard({
 
           <div className="mx-3 border-t border-surface-primary mb-1 shrink-0" />
 
-          {/* Course list */}
-          <ul className="flex-1 overflow-y-auto px-2 py-1">
-            {filteredCourses.length === 0 && search && (
-              <li className="px-3 py-4 text-center text-content-muted" style={{ fontSize: 12 }}>
-                No courses match "{search}"
-              </li>
-            )}
-            {filteredCourses.map((course) => {
-              const isSelected = activeSection === 'course' && selectedCourseId === course.id
-              const isLoading = loadingCourseId === course.id
-              const isFailed = failedCourses[course.id] === true
-              const dot = getGradeDot(courseContext[course.id])
+          {/* Course list — scrollable area contains active + past */}
+          <div className="flex-1 overflow-y-auto">
 
-              if (isFailed) {
-                return (
-                  <li key={course.id}>
-                    <button
-                      onClick={() => onRetryCourseFetch(course)}
-                      className="w-full text-left rounded-[var(--radius-md)] transition-colors"
-                      style={{ padding: '10px 12px' }}
-                      onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.backgroundColor = 'var(--bg-tertiary)' }}
-                      onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.backgroundColor = '' }}
-                    >
-                      <p className="font-semibold uppercase text-content-secondary truncate" style={{ fontSize: 12 }}>
-                        {course.course_code}
-                      </p>
-                      <p className="truncate" style={{ fontSize: 11, color: 'var(--color-warning)', marginTop: 2 }}>
-                        Failed to load — retry
-                      </p>
-                    </button>
-                  </li>
-                )
-              }
-
-              return (
-                <li key={course.id}>
-                  <button
-                    onClick={() => handleCourseClick(course)}
-                    className="w-full text-left rounded-[var(--radius-md)]"
-                    style={
-                      isSelected
-                        ? { padding: '10px 9px', marginLeft: -3, paddingLeft: 9, borderLeft: '3px solid var(--accent-primary)', backgroundColor: 'var(--accent-soft)' }
-                        : { padding: '10px 12px', transition: 'background-color 0.12s ease' }
-                    }
-                    onMouseEnter={(e) => { if (!isSelected) (e.currentTarget as HTMLElement).style.backgroundColor = 'var(--bg-tertiary)' }}
-                    onMouseLeave={(e) => { if (!isSelected) (e.currentTarget as HTMLElement).style.backgroundColor = '' }}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <p
-                        className="font-semibold uppercase truncate"
-                        style={{ fontSize: 12, color: isSelected ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
-                      >
-                        {course.course_code}
-                      </p>
-                      <div className="shrink-0">
-                        {isLoading ? (
-                          <svg className="spinner-pulse text-content-muted" xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="none" viewBox="0 0 24 24">
-                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                          </svg>
-                        ) : (
-                          <span className="block rounded-full" style={{ width: 8, height: 8, backgroundColor: dot.hex }} title={dot.title} />
-                        )}
-                      </div>
-                    </div>
-                    <p className="text-content-primary truncate" style={{ fontSize: 13, marginTop: 2 }}>
-                      {course.name}
-                    </p>
-                  </button>
+            {/* Active courses */}
+            <ul className="px-2 py-1">
+              {filteredActive.length === 0 && search && (
+                <li className="px-3 py-2 text-center text-content-muted" style={{ fontSize: 12 }}>
+                  No active courses match
                 </li>
-              )
-            })}
-          </ul>
+              )}
+              {filteredActive.map((course) => renderCourseItem(course, false))}
+            </ul>
+
+            {/* Past Courses collapsible section */}
+            {(pastCourses.length > 0 || (search && filteredPast.length > 0)) && (
+              <>
+                <div className="mx-3 border-t border-surface-primary my-1 shrink-0" />
+                <div className="px-2">
+                  <button
+                    onClick={() => setPastCoursesOpen((o) => !o)}
+                    className="w-full flex items-center gap-1.5 rounded-[var(--radius-md)] px-2 py-1.5 transition-colors"
+                    style={{ color: 'var(--text-muted)' }}
+                    onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.backgroundColor = 'var(--bg-tertiary)' }}
+                    onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.backgroundColor = '' }}
+                  >
+                    <svg
+                      width="11" height="11" fill="none" viewBox="0 0 24 24"
+                      stroke="currentColor" strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round"
+                      style={{ transition: 'transform 0.18s ease', transform: pastCoursesOpen ? 'rotate(90deg)' : 'rotate(0deg)', flexShrink: 0 }}
+                    >
+                      <polyline points="9 18 15 12 9 6" />
+                    </svg>
+                    <span style={{ fontSize: 11, fontWeight: 600, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+                      Past Courses
+                    </span>
+                    <span style={{ fontSize: 10, color: 'var(--text-muted)', marginLeft: 'auto' }}>
+                      {pastCourses.length}
+                    </span>
+                  </button>
+
+                  {pastCoursesOpen && (
+                    <div>
+                      {pastTermGroups.length === 0 && search ? (
+                        <p className="px-2 py-2 text-content-muted" style={{ fontSize: 12 }}>No past courses match</p>
+                      ) : (
+                        pastTermGroups.map((group) => (
+                          <div key={group.key}>
+                            <p
+                              className="px-2 pt-2 pb-1 font-medium text-content-muted uppercase truncate"
+                              style={{ fontSize: 10, letterSpacing: '0.07em' }}
+                            >
+                              {group.termName}
+                            </p>
+                            <ul>
+                              {group.courses.map((course) => renderCourseItem(course, true))}
+                            </ul>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
 
           {/* ── Bottom nav divider ─────────────────────────────────────────── */}
           <div className="mx-3 border-t border-surface-primary mt-1 shrink-0" />
 
-          {/* Bottom nav: Calendar, To-Do, Analytics */}
+          {/* Bottom nav: Calendar, To-Do, Analytics, Announcements */}
           <nav className="shrink-0 px-2 py-2">
             {BOTTOM_NAV.map((item) => {
               const isActive = activeSection === item.id
+              const badge = item.id === 'announcements' && announcementsUnreadCount > 0
+                ? announcementsUnreadCount
+                : null
               return (
                 <button
                   key={item.id}
@@ -500,10 +622,20 @@ export default function Dashboard({
                   </span>
                   <span
                     className="font-medium"
-                    style={{ fontSize: 13, color: isActive ? 'var(--accent-primary)' : 'var(--text-primary)' }}
+                    style={{ fontSize: 13, color: isActive ? 'var(--accent-primary)' : 'var(--text-primary)', flex: 1 }}
                   >
                     {item.label}
                   </span>
+                  {badge !== null && (
+                    <span style={{
+                      fontSize: 10, fontWeight: 700,
+                      padding: '1px 5px', borderRadius: 99,
+                      backgroundColor: '#ef4444', color: '#fff',
+                      flexShrink: 0,
+                    }}>
+                      {badge}
+                    </span>
+                  )}
                 </button>
               )
             })}
@@ -512,7 +644,7 @@ export default function Dashboard({
           {/* Disconnect footer */}
           <div className="shrink-0 border-t border-surface-primary px-4 py-4">
             <div className="flex items-center justify-between">
-              <span className="text-content-muted" style={{ fontSize: 12 }}>Canvas AI</span>
+              <span className="text-content-muted" style={{ fontSize: 12 }}>Canvas Amigo</span>
               <button
                 onClick={onReconnect}
                 className="text-content-muted hover:text-content-secondary transition-colors"
@@ -527,19 +659,36 @@ export default function Dashboard({
         {/* ── Main content ─────────────────────────────────────────────────── */}
         <main className="flex-1 overflow-hidden flex flex-col">
 
+          {/* Banner: past course selected + active-only section */}
+          {showActiveOnlyBanner && (
+            <div
+              className="shrink-0 flex items-center justify-center gap-2 px-4 py-2"
+              style={{ backgroundColor: 'var(--bg-tertiary)', borderBottom: '1px solid var(--border-primary)' }}
+            >
+              <svg width="13" height="13" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" style={{ color: 'var(--text-muted)', flexShrink: 0 }}>
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" y1="8" x2="12" y2="12" />
+                <line x1="12" y1="16" x2="12.01" y2="16" />
+              </svg>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                These views show current semester only
+              </span>
+            </div>
+          )}
+
           {/* Global section views */}
           {activeSection === 'calendar' && (
             <CalendarView
               canvasUrl={canvasUrl}
               token={token}
-              courses={courses}
+              courses={activeCourses}
               onViewInChat={handleViewInChat}
             />
           )}
           {activeSection === 'todo' && (
             <TodoView
-              courses={courses}
-              courseContext={courseContext}
+              courses={activeCourses}
+              courseContext={activeContexts}
               onNavigateToCourseChat={handleOpenCourseChat}
             />
           )}
@@ -549,10 +698,21 @@ export default function Dashboard({
               courseContext={courseContext}
               canvasUrl={canvasUrl}
               token={token}
+              loadingCourseId={loadingCourseId}
+              onLoadCourseContext={onLoadCourseContext}
               onNavigateToCourse={(courseId) => {
                 const course = courses.find((c) => c.id === courseId)
                 if (course) handleCourseClick(course)
               }}
+            />
+          )}
+          {activeSection === 'announcements' && (
+            <AnnouncementsView
+              courses={activeCourses}
+              canvasUrl={canvasUrl}
+              token={token}
+              cache={announcementsCache}
+              onCacheUpdate={setAnnouncementsCache}
             />
           )}
 
@@ -583,11 +743,9 @@ export default function Dashboard({
                 <ChatInterface
                   key="overview"
                   isOverview
-                  allCourses={courses}
-                  allContexts={courseContext}
+                  allCourses={activeCourses}
+                  allContexts={activeContexts}
                   onRefresh={onRefresh}
-                  initialMessages={overviewHistory}
-                  onHistoryUpdate={onOverviewHistoryUpdate}
                   canvasUrl={canvasUrl}
                   token={token}
                 />
@@ -599,8 +757,6 @@ export default function Dashboard({
                   course={selectedCourse}
                   context={selectedContext}
                   onRefresh={onRefresh}
-                  initialMessages={chatHistory[selectedCourse.id] ?? []}
-                  onHistoryUpdate={(msgs) => onHistoryUpdate(selectedCourse.id, msgs)}
                   activeTab={getActiveTab(selectedCourse.id)}
                   onTabChange={(tab) => setActiveTab(selectedCourse.id, tab)}
                   canvasUrl={canvasUrl}

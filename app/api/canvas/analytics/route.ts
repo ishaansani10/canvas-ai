@@ -27,6 +27,7 @@ export type CourseAnalytics = {
   courseName: string
   courseCode: string
   currentGradePercent: number | null
+  currentGrade: string | null
   assignmentCount: number
   gradedCount: number
   missingCount: number
@@ -73,13 +74,15 @@ function computeCourseAnalytics(
     ? (rawAssignments as RawAssignment[]).filter((a) => !a.omit_from_final_grade)
     : []
 
-  // Extract current grade from enrollment
+  // Extract current grade from enrollment — use Canvas values directly, never compute
   let currentGradePercent: number | null = null
+  let currentGrade: string | null = null
   if (Array.isArray(rawEnrollment) && rawEnrollment.length > 0) {
     const entry = rawEnrollment[0] as Record<string, unknown>
     const grades = entry.grades as Record<string, unknown> | null | undefined
-    if (grades && typeof grades.current_score === 'number') {
-      currentGradePercent = grades.current_score
+    if (grades) {
+      if (typeof grades.current_score === 'number') currentGradePercent = grades.current_score
+      if (typeof grades.current_grade === 'string') currentGrade = grades.current_grade
     }
   }
 
@@ -155,6 +158,7 @@ function computeCourseAnalytics(
     courseName: course.name,
     courseCode: course.course_code,
     currentGradePercent,
+    currentGrade,
     assignmentCount: assignments.length,
     gradedCount,
     missingCount,
@@ -183,6 +187,7 @@ export async function POST(request: Request) {
           courseName: course.name,
           courseCode: course.course_code,
           currentGradePercent: null,
+          currentGrade: null,
           assignmentCount: 0,
           gradedCount: 0,
           missingCount: 0,

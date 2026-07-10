@@ -3,12 +3,20 @@
 import { useRef, useState } from 'react'
 import Dashboard from './components/Dashboard'
 import ThemeToggle from './components/ThemeToggle'
-import type { Message } from './components/ChatInterface'
+
+type Term = {
+  id: number
+  name: string
+  start_at: string | null
+  end_at: string | null
+}
 
 type Course = {
   id: number
   name: string
   course_code: string
+  enrollment_state: 'active' | 'completed'
+  term?: Term
 }
 
 type Profile = {
@@ -25,6 +33,7 @@ type CourseContext = {
   announcements: unknown | null
   modules: unknown | null
   enrollment: unknown | null
+  syllabusData?: unknown
 }
 
 export default function Home() {
@@ -40,26 +49,19 @@ export default function Home() {
   const [loadingCourseId, setLoadingCourseId] = useState<number | null>(null)
   const [selectedCourseId, setSelectedCourseId] = useState<number | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState(false)
-  const [chatHistory, setChatHistory] = useState<Record<number, Message[]>>({})
   const [overviewMode, setOverviewMode] = useState(false)
   const [loadingOverview, setLoadingOverview] = useState(false)
-  const [overviewHistory, setOverviewHistory] = useState<Message[]>([])
   const [sessionExpired, setSessionExpired] = useState(false)
   const [failedCourses, setFailedCourses] = useState<Record<number, boolean>>({})
   const [landingExiting, setLandingExiting] = useState(false)
   const pendingCoursesRef = useRef<Course[] | null>(null)
   const pendingProfileRef = useRef<Profile | null>(null)
 
-  const handleHistoryUpdate = (courseId: number, messages: Message[]) => {
-    setChatHistory((prev) => ({ ...prev, [courseId]: messages }))
-  }
-
   const handleReconnect = () => {
     setCourses(null)
     setProfile(null)
     setCourseContext({})
     courseContextCacheRef.current = {}
-    setChatHistory({})
     setSessionExpired(false)
     setFailedCourses({})
     setSelectedCourseId(null)
@@ -68,7 +70,6 @@ export default function Home() {
     setError('')
     setOverviewMode(false)
     setLoadingOverview(false)
-    setOverviewHistory([])
     setLandingExiting(false)
     pendingCoursesRef.current = null
     pendingProfileRef.current = null
@@ -95,7 +96,10 @@ export default function Home() {
       if (!connectRes.ok) {
         throw new Error(connectData.error)
       }
-      pendingCoursesRef.current = connectData
+      pendingCoursesRef.current = [
+        ...(connectData.activeCourses ?? []),
+        ...(connectData.pastCourses ?? []),
+      ]
 
       if (profileRes.ok) {
         const profileData = await profileRes.json()
@@ -181,6 +185,7 @@ export default function Home() {
     setSidebarOpen(false)
 
     const missingIds = (courses ?? [])
+      .filter((c) => c.enrollment_state === 'active')
       .map((c) => c.id)
       .filter((id) => courseContextCacheRef.current[id] === undefined)
 
@@ -205,20 +210,21 @@ export default function Home() {
         courseContext={courseContext}
         sidebarOpen={sidebarOpen}
         onCourseSelect={handleCourseSelect}
+        onLoadCourseContext={(course) => {
+          if (courseContextCacheRef.current[course.id] === undefined) {
+            fetchCourseContext(course.id)
+          }
+        }}
         onSidebarToggle={() => setSidebarOpen((o) => !o)}
         onSidebarClose={() => setSidebarOpen(false)}
         onRefresh={handleRefreshCourse}
-        chatHistory={chatHistory}
-        onHistoryUpdate={handleHistoryUpdate}
         sessionExpired={sessionExpired}
         failedCourses={failedCourses}
         onReconnect={handleReconnect}
         onRetryCourseFetch={handleCourseSelect}
         overviewMode={overviewMode}
         loadingOverview={loadingOverview}
-        overviewHistory={overviewHistory}
         onOverviewSelect={handleOverviewSelect}
-        onOverviewHistoryUpdate={(msgs) => setOverviewHistory(msgs)}
         canvasUrl={canvasUrl}
         token={token}
       />
@@ -254,7 +260,7 @@ export default function Home() {
             </svg>
           </div>
           <h1 className="text-[32px] font-semibold text-content-primary tracking-tight leading-none">
-            Canvas AI
+            Canvas Amigo
           </h1>
           <p className="text-[16px] text-content-secondary mt-2">
             Your intelligent study assistant
